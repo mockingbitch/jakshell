@@ -134,6 +134,37 @@ thread_local! {
     static HEREDOC_OPEN: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Vị trí của từng token trong lần `tokenize` gần nhất — parser lấy ngay sau
+/// đó để gắn số dòng (`$LINENO`) và cắt source của function (`declare -f`).
+#[derive(Default)]
+pub struct TokenMeta {
+    /// Số dòng (1-based, đã cộng gốc) của từng token.
+    pub lines: Vec<u32>,
+    /// Khoảng ký tự [đầu, cuối) của từng token trong `source`.
+    pub spans: Vec<(usize, usize)>,
+    pub source: Vec<char>,
+}
+
+thread_local! {
+    static TOKEN_META: std::cell::RefCell<TokenMeta> = std::cell::RefCell::new(TokenMeta::default());
+    /// Số dòng cộng thêm: text được parse lúc chạy (eval, `$(…)`, trap, khối
+    /// của script) nằm ở dòng nào của file gốc.
+    static LINE_BASE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Đặt gốc số dòng cho các lần tokenize sau; trả về giá trị cũ.
+pub fn set_line_base(base: u32) -> u32 {
+    LINE_BASE.with(|c| c.replace(base))
+}
+
+/// Metadata của lần tokenize gần nhất, nếu khớp số token.
+pub fn take_meta(token_count: usize) -> Option<TokenMeta> {
+    TOKEN_META.with(|m| {
+        let mut m = m.borrow_mut();
+        (m.lines.len() == token_count && token_count > 0).then(|| std::mem::take(&mut *m))
+    })
+}
+
 pub fn last_heredoc_unterminated() -> bool {
     HEREDOC_OPEN.with(|c| c.get())
 }
@@ -148,8 +179,27 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
     let mut i = 0;
     let mut pending_heredocs: Vec<PendingHereDoc> = Vec::new();
     HEREDOC_OPEN.with(|c| c.set(false));
+    // Token sinh ra trong 1 vòng lặp nhận vị trí bắt đầu của vòng đó.
+    let base = LINE_BASE.with(Cell::get);
+    let mut lines: Vec<u32> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut line = base + 1;
+    let mut counted = 0; // đã đếm xuống dòng tới chỉ số này
+    let mut iter_start = 0;
+    macro_rules! mark {
+        () => {
+            if lines.len() < tokens.len() {
+                line += bytes[counted..iter_start].iter().filter(|c| **c == '\n').count() as u32;
+                counted = iter_start;
+                lines.resize(tokens.len(), line);
+                spans.resize(tokens.len(), (iter_start, i));
+            }
+        };
+    }
 
     while i < bytes.len() {
+        mark!();
+        iter_start = i;
         let c = bytes[i];
         // Xuống dòng = dấu phân tách lệnh (như `;`). Quan trọng khi user paste
         // nhiều dòng cùng lúc: mỗi dòng là 1 lệnh riêng, không bị gộp làm một.
@@ -301,6 +351,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
         read_heredoc_bodies(&bytes, bytes.len(), &mut tokens, &mut pending_heredocs);
     }
 
+    mark!();
+    let _ = counted;
+    TOKEN_META.with(|m| *m.borrow_mut() = TokenMeta { lines, spans, source: bytes });
     Ok(tokens)
 }
 
@@ -452,6 +505,62 @@ fn flush(buf: &mut String, parts: &mut Vec<WordPart>, quoted: bool) {
     }
 }
 
+/// Đọc cụm extglob tại `start` (ký tự `?*+@!`, ngay sau là `(`) tới `)` khớp.
+/// Phần trong nháy thành ký tự được escape bằng `\` (khớp nguyên văn).
+/// `None` nếu không đóng ngoặc trên cùng dòng lệnh.
+fn read_extglob(bytes: &[char], start: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    out.push(bytes[start]);
+    out.push('(');
+    let mut depth = 1;
+    let mut i = start + 2;
+    let escape = |out: &mut String, c: char| {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|' | '+' | '@' | '!') {
+            out.push('\\');
+        }
+        out.push(c);
+    };
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            '\n' | ';' | '&' | '<' | '>' | '$' | '`' => return None,
+            '\\' if i + 1 < bytes.len() => {
+                escape(&mut out, bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            '\'' | '"' => {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] != c {
+                    if c == '"' && bytes[j] == '$' {
+                        return None;
+                    }
+                    escape(&mut out, bytes[j]);
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                i = j + 1;
+                continue;
+            }
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    out.push(')');
+                    return Some((out, i + 1));
+                }
+            }
+            c if c.is_whitespace() && depth == 0 => return None,
+            _ => {}
+        }
+        out.push(c);
+        i += 1;
+    }
+    None
+}
+
 /// Đọc 1 từ bắt đầu tại `start`. `embedded` = đang đọc chuỗi con bên trong
 /// `${x:-...}` / pattern: khoảng trắng và toán tử là chữ thường, không kết thúc từ.
 fn read_word(bytes: &[char], start: usize, embedded: bool) -> Result<(Vec<WordPart>, usize)> {
@@ -468,6 +577,14 @@ fn read_word(bytes: &[char], start: usize, embedded: bool) -> Result<(Vec<WordPa
             parts.push(WordPart::ProcSub(inner, c == '<'));
             i = next;
             continue;
+        }
+        // extglob `?(…)` `*(…)` `+(…)` `@(…)` `!(…)`: cả cụm thuộc về từ này.
+        if !embedded && matches!(c, '?' | '*' | '+' | '@' | '!') && bytes.get(i + 1) == Some(&'(') {
+            if let Some((text, next)) = read_extglob(bytes, i) {
+                buf.push_str(&text);
+                i = next;
+                continue;
+            }
         }
         // operator/whitespace ends word
         if !embedded && is_meta(c) {

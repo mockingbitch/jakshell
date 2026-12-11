@@ -59,6 +59,7 @@ pub fn local(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     let mut assoc = false;
     let mut ro = false;
     let mut export = false;
+    let mut nameref = false;
     let mut code = 0;
     for a in args {
         if let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty() && !f.contains('=')) {
@@ -68,7 +69,8 @@ pub fn local(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
                     'A' => assoc = true,
                     'r' => ro = true,
                     'x' => export = true,
-                    'i' | 'l' | 'u' | 'n' | 't' => {}
+                    'n' => nameref = true,
+                    'i' | 'l' | 'u' | 't' => {}
                     _ => return Err(anyhow!("local: -{}: tuỳ chọn không hợp lệ", f)),
                 }
             }
@@ -81,6 +83,20 @@ pub fn local(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
         sh.env.remove(name);
         sh.arrays.remove(name);
         sh.assocs.remove(name);
+        if nameref {
+            // `local -n ref=tên`: mọi thao tác trên `ref` đi tới biến `tên`.
+            match value {
+                Some(target) if target == name => {
+                    eprintln!("jaksh: local: {}: nameref không được trỏ tới chính nó", name);
+                    code = 1;
+                }
+                Some(target) => {
+                    sh.namerefs.insert(name.to_string(), target.to_string());
+                }
+                None => {}
+            }
+            continue;
+        }
         if assoc {
             sh.set_assoc(name, BTreeMap::new())?;
         } else if indexed {

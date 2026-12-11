@@ -77,6 +77,29 @@ pub struct Shell {
     pub ui: UiConfig,
     pub update: UpdateConfig,
     pub news: NewsConfig,
+    pub ai: AiConfig,
+    pub autoenv: AutoenvConfig,
+    /// Prompt bên phải (rỗng = tắt) và prompt thu gọn sau khi Enter.
+    pub rprompt_template: String,
+    pub transient_template: String,
+    /// Abbreviation kiểu fish: gõ `gs` + dấu cách → bung thành `git status`.
+    pub abbrs: BTreeMap<String, String>,
+    /// Nameref (`declare -n ref=target`): tên → biến đích.
+    pub namerefs: HashMap<String, String>,
+    /// Text gốc của thân function (cho `declare -f`).
+    pub function_sources: HashMap<String, Rc<str>>,
+    /// `$BASH_COMMAND` — text của lệnh đang / sắp chạy.
+    pub current_command: Option<Rc<str>>,
+    /// `$LINENO` — dòng của lệnh đang chạy (0 = chưa biết).
+    pub lineno: u32,
+    /// Lệnh tương tác gần nhất + exit code + thời lượng (cho `jak fix`, `{duration}`).
+    pub last_line: String,
+    pub last_line_status: i32,
+    pub last_duration_ms: u64,
+    /// `jak ask` chọn "sửa": đặt sẵn lệnh lên prompt kế tiếp.
+    pub prefill_request: Option<String>,
+    /// Trạng thái tự nạp `.jakenv` / `.env`.
+    pub autoenv_state: crate::autoenv::State,
 }
 
 /// Điều khiển luồng chờ xử lý sau `break` / `continue` / `return`.
@@ -96,6 +119,8 @@ pub enum SavedVar {
     Scalar(String, bool),
     Indexed(BTreeMap<i64, String>),
     Assoc(BTreeMap<String, String>),
+    /// Tên này đang là nameref trỏ tới biến khác.
+    Ref(String),
 }
 
 /// Chỉ số mảng đã tính.
@@ -172,11 +197,13 @@ pub struct ShellOpts {
     pub noclobber: bool,
     /// `-f` / `-o noglob`: tắt glob.
     pub noglob: bool,
+    /// `-T` / `-o functrace`: function kế thừa trap DEBUG / RETURN.
+    pub functrace: bool,
 }
 
 impl ShellOpts {
     /// Cặp (tên -o, chữ cái) — dùng cho `set -o`, `set -x`, `$-`.
-    pub const NAMES: [(&'static str, char); 7] = [
+    pub const NAMES: [(&'static str, char); 8] = [
         ("errexit", 'e'),
         ("nounset", 'u'),
         ("xtrace", 'x'),
@@ -184,6 +211,7 @@ impl ShellOpts {
         ("allexport", 'a'),
         ("noclobber", 'C'),
         ("noglob", 'f'),
+        ("functrace", 'T'),
     ];
 
     pub fn get(&self, name: &str) -> Option<bool> {
@@ -195,6 +223,7 @@ impl ShellOpts {
             "allexport" => self.allexport,
             "noclobber" => self.noclobber,
             "noglob" => self.noglob,
+            "functrace" => self.functrace,
             _ => return None,
         })
     }
@@ -208,6 +237,7 @@ impl ShellOpts {
             "allexport" => &mut self.allexport,
             "noclobber" => &mut self.noclobber,
             "noglob" => &mut self.noglob,
+            "functrace" => &mut self.functrace,
             _ => return false,
         };
         *slot = on;
@@ -237,6 +267,19 @@ pub struct UiConfig {
     pub syntax_highlight: bool,
     /// Hỏi xác nhận trước lệnh nguy hiểm (`rm -rf /`, `chmod -R 777 /`…).
     pub confirm_dangerous: bool,
+    /// Lệnh chạy lâu hơn bấy nhiêu giây thì báo desktop + chuông khi xong
+    /// (0 = tắt). Trình tương tác (vim, ssh, less…) được bỏ qua.
+    pub notify_after_secs: u64,
+    /// Thêm các lệnh không bao giờ báo (ngoài danh sách dựng sẵn).
+    pub notify_ignore: Vec<String>,
+    /// Gửi chuỗi OSC 7 (thư mục hiện tại) + OSC 133 (đánh dấu prompt / output)
+    /// cho terminal: tab mới mở đúng thư mục, VSCode / iTerm2 / kitty / WezTerm
+    /// hiện ✓/✗ từng lệnh và nhảy giữa các lệnh.
+    pub terminal_integration: bool,
+    /// Đặt tiêu đề tab/cửa sổ theo thư mục (ở prompt) và lệnh đang chạy.
+    pub title: bool,
+    /// Sau khi Enter, prompt cũ co lại thành dạng ngắn (`transient` template).
+    pub transient_prompt: bool,
 }
 
 impl Default for UiConfig {
@@ -248,6 +291,11 @@ impl Default for UiConfig {
             edit_mode: "emacs".into(),
             syntax_highlight: true,
             confirm_dangerous: true,
+            notify_after_secs: 30,
+            notify_ignore: Vec::new(),
+            terminal_integration: true,
+            title: true,
+            transient_prompt: false,
         }
     }
 }
@@ -299,7 +347,8 @@ impl Default for GreetingConfig {
 pub struct TimingConfig {
     /// Bật/tắt hiển thị thời gian sau mỗi lệnh.
     pub enabled: bool,
-    /// Chỉ hiện nếu thời gian thực thi >= ngưỡng này (ms). 0 = luôn hiện.
+    /// Chỉ hiện thời gian nếu lệnh chạy >= ngưỡng này (ms); 0 = luôn hiện.
+    /// Lệnh lỗi nhanh hơn ngưỡng vẫn được báo `✗ exit N`.
     pub threshold_ms: u64,
     /// Nếu true: kèm exit code khi khác 0.
     pub show_status: bool,
@@ -311,7 +360,7 @@ impl Default for TimingConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            threshold_ms: 0,
+            threshold_ms: 1000,
             show_status: true,
             show_hint: true,
         }
@@ -325,9 +374,11 @@ pub struct UpdateConfig {
     pub check: bool,
     /// Tối thiểu bao nhiêu giờ giữa 2 lần gọi mạng kiểm tra (mặc định 24h).
     pub interval_hours: u64,
-    /// Khi user chọn "để sau": im trong bao nhiêu giờ rồi nhắc lại (mặc định 8h).
+    /// Đã nhắc về một bản mới thì im bao nhiêu giờ rồi mới nhắc lại (mặc định 24h).
     pub remind_hours: u64,
-    /// true = hỏi tương tác (Có / Để sau / Bỏ qua / Không); false = chỉ in 1 dòng nhắc.
+    /// Không còn dùng (trước đây: hỏi y/n lúc mở shell). Giữ để file cấu hình
+    /// cũ vẫn đọc được; giờ thông báo chỉ là 1 dòng, không bao giờ chặn chờ nhập.
+    #[allow(dead_code)]
     pub prompt: bool,
 }
 
@@ -336,8 +387,8 @@ impl Default for UpdateConfig {
         Self {
             check: true,
             interval_hours: 24,
-            remind_hours: 8,
-            prompt: true,
+            remind_hours: 24,
+            prompt: false,
         }
     }
 }
@@ -376,6 +427,40 @@ impl Default for NewsConfig {
             api_key: String::new(),
             ai: true,
         }
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(default)]
+pub struct AiConfig {
+    /// Bật `jak ask` / `jak fix`.
+    pub enabled: bool,
+    /// Model Claude dùng cho `jak ask` / `jak fix`.
+    pub model: String,
+    /// Mức suy luận (`low` nhanh nhất · `medium` · `high`). Rỗng = mặc định của model.
+    pub effort: String,
+    /// API key Anthropic. Nên để rỗng và dùng env `ANTHROPIC_API_KEY`.
+    pub api_key: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self { enabled: true, model: "claude-opus-5-5".into(), effort: "low".into(), api_key: String::new() }
+    }
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(default)]
+pub struct AutoenvConfig {
+    /// Tự nạp biến môi trường từ file trong thư mục (sau khi `jak trust`).
+    pub enabled: bool,
+    /// Tên file được tìm, theo thứ tự ưu tiên.
+    pub files: Vec<String>,
+}
+
+impl Default for AutoenvConfig {
+    fn default() -> Self {
+        Self { enabled: true, files: vec![".jakenv".into(), ".env".into()] }
     }
 }
 
@@ -491,6 +576,20 @@ impl Shell {
             ui: UiConfig::default(),
             update: UpdateConfig::default(),
             news: NewsConfig::default(),
+            ai: AiConfig::default(),
+            autoenv: AutoenvConfig::default(),
+            rprompt_template: String::new(),
+            transient_template: "{arrow} ".into(),
+            abbrs: BTreeMap::new(),
+            namerefs: HashMap::new(),
+            function_sources: HashMap::new(),
+            current_command: None,
+            lineno: 0,
+            last_line: String::new(),
+            last_line_status: 0,
+            last_duration_ms: 0,
+            prefill_request: None,
+            autoenv_state: Default::default(),
         })
     }
 
@@ -513,6 +612,10 @@ impl Shell {
         self.config_dir.join("history.jsonl")
     }
 
+    pub fn config_dir(&self) -> &std::path::Path {
+        &self.config_dir
+    }
+
     pub fn rc_toml_path(&self) -> PathBuf {
         dirs::home_dir()
             .map(|h| h.join(".jakshrc.toml"))
@@ -525,7 +628,26 @@ impl Shell {
             .unwrap_or_else(|| PathBuf::from(".jakshrc"))
     }
 
+    /// Đích cuối của nameref (`declare -n`), `None` nếu `name` không phải nameref
+    /// (hoặc trỏ vòng).
+    pub fn nameref_target(&self, name: &str) -> Option<String> {
+        if self.namerefs.is_empty() {
+            return None;
+        }
+        let mut cur = self.namerefs.get(name)?;
+        for _ in 0..8 {
+            match self.namerefs.get(cur) {
+                Some(next) => cur = next,
+                None => return Some(cur.clone()),
+            }
+        }
+        None
+    }
+
     pub fn get_var(&self, name: &str) -> Option<String> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.get_var(&t);
+        }
         match name {
             "?" => return Some(self.last_status.to_string()),
             "PWD" => return Some(self.cwd.display().to_string()),
@@ -546,7 +668,8 @@ impl Shell {
                 return Some((x % 32768).to_string());
             }
             "SECONDS" => return Some(self.started.elapsed().as_secs().to_string()),
-            "LINENO" => return Some(self.env.get("LINENO").cloned().unwrap_or_else(|| "1".into())),
+            "LINENO" => return Some(self.lineno.max(1).to_string()),
+            "BASH_COMMAND" => return self.current_command.as_ref().map(|c| c.to_string()),
             "FUNCNAME" => return self.funcnames.last().cloned(),
             _ => {}
         }
@@ -565,15 +688,24 @@ impl Shell {
 
     /// Có phải mảng kết hợp không.
     pub fn is_assoc(&self, name: &str) -> bool {
+        if let Some(t) = self.nameref_target(name) {
+            return self.is_assoc(&t);
+        }
         self.assocs.contains_key(name)
     }
 
     pub fn is_array(&self, name: &str) -> bool {
+        if let Some(t) = self.nameref_target(name) {
+            return self.is_array(&t);
+        }
         self.arrays.contains_key(name) || self.assocs.contains_key(name) || name == "FUNCNAME"
     }
 
     /// `${a[i]}`.
     pub fn get_index(&self, name: &str, idx: &Index) -> Option<String> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.get_index(&t, idx);
+        }
         match idx {
             Index::Key(k) => self.assocs.get(name).and_then(|m| m.get(k).cloned()),
             Index::Num(i) => {
@@ -597,6 +729,9 @@ impl Shell {
 
     /// `${a[@]}` — giá trị theo thứ tự chỉ số; biến thường → 1 phần tử.
     pub fn array_values(&self, name: &str) -> Vec<String> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.array_values(&t);
+        }
         if name == "FUNCNAME" {
             return self.funcnames.iter().rev().cloned().collect();
         }
@@ -611,6 +746,9 @@ impl Shell {
 
     /// `${!a[@]}` — các chỉ số / khoá.
     pub fn array_keys(&self, name: &str) -> Vec<String> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.array_keys(&t);
+        }
         if let Some(a) = self.arrays.get(name) {
             return a.keys().map(|k| k.to_string()).collect();
         }
@@ -625,6 +763,9 @@ impl Shell {
 
     /// `a[i]=v`. Biến thường được chuyển thành mảng (giá trị cũ ở chỉ số 0).
     pub fn set_index(&mut self, name: &str, idx: Index, value: &str) -> Result<()> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.set_index(&t, idx, value);
+        }
         if self.readonly.contains(name) {
             return Err(anyhow!("{}: biến chỉ đọc (readonly)", name));
         }
@@ -662,6 +803,9 @@ impl Shell {
 
     /// `a=(x y z)` — thay toàn bộ mảng chỉ số.
     pub fn set_array(&mut self, name: &str, values: BTreeMap<i64, String>) -> Result<()> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.set_array(&t, values);
+        }
         if self.readonly.contains(name) {
             return Err(anyhow!("{}: biến chỉ đọc (readonly)", name));
         }
@@ -676,6 +820,9 @@ impl Shell {
 
     /// `declare -A m=([k]=v …)` / `m=([k]=v)` khi m đã là mảng kết hợp.
     pub fn set_assoc(&mut self, name: &str, values: BTreeMap<String, String>) -> Result<()> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.set_assoc(&t, values);
+        }
         if self.readonly.contains(name) {
             return Err(anyhow!("{}: biến chỉ đọc (readonly)", name));
         }
@@ -708,6 +855,9 @@ impl Shell {
     /// tiến trình để lệnh con thấy; biến thường thì chỉ shell thấy. Gán vào tên
     /// mảng = gán phần tử 0 (như bash).
     pub fn set_var(&mut self, name: &str, value: &str) -> Result<()> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.set_var(&t, value);
+        }
         if self.readonly.contains(name) {
             return Err(anyhow!("{}: biến chỉ đọc (readonly)", name));
         }
@@ -729,6 +879,9 @@ impl Shell {
 
     /// `export NAME[=value]`.
     pub fn export_var(&mut self, name: &str, value: Option<&str>) -> Result<()> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.export_var(&t, value);
+        }
         if let Some(v) = value {
             if self.readonly.contains(name) {
                 return Err(anyhow!("{}: biến chỉ đọc (readonly)", name));
@@ -749,6 +902,9 @@ impl Shell {
     }
 
     pub fn unset_var(&mut self, name: &str) -> Result<()> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.unset_var(&t);
+        }
         if self.readonly.contains(name) {
             return Err(anyhow!("{}: không unset được biến chỉ đọc", name));
         }
@@ -763,6 +919,9 @@ impl Shell {
 
     /// `unset 'a[i]'`.
     pub fn unset_index(&mut self, name: &str, idx: &Index) -> Result<()> {
+        if let Some(t) = self.nameref_target(name) {
+            return self.unset_index(&t, idx);
+        }
         if self.readonly.contains(name) {
             return Err(anyhow!("{}: không unset được biến chỉ đọc", name));
         }
@@ -788,7 +947,9 @@ impl Shell {
     /// `local NAME` trong function: lưu trạng thái cũ (1 lần mỗi tầng) để trả lại
     /// khi function kết thúc. Ngoài function → lỗi như bash.
     pub fn make_local(&mut self, name: &str) -> Result<()> {
-        let saved = if let Some(a) = self.arrays.get(name) {
+        let saved = if let Some(t) = self.namerefs.get(name) {
+            SavedVar::Ref(t.clone())
+        } else if let Some(a) = self.arrays.get(name) {
             SavedVar::Indexed(a.clone())
         } else if let Some(m) = self.assocs.get(name) {
             SavedVar::Assoc(m.clone())
@@ -804,6 +965,8 @@ impl Shell {
             return Ok(());
         }
         frame.push((name.to_string(), saved));
+        // Biến local che nameref cùng tên ở tầng ngoài.
+        self.namerefs.remove(name);
         Ok(())
     }
 
@@ -811,6 +974,8 @@ impl Shell {
     pub fn pop_locals(&mut self) {
         let Some(frame) = self.local_frames.pop() else { return };
         for (name, saved) in frame.into_iter().rev() {
+            // Nameref local: chỉ gỡ tham chiếu, biến đích không thuộc tầng này.
+            self.namerefs.remove(&name);
             self.env.remove(&name);
             self.arrays.remove(&name);
             self.assocs.remove(&name);
@@ -834,6 +999,9 @@ impl Shell {
                 }
                 SavedVar::Assoc(m) => {
                     self.assocs.insert(name, m);
+                }
+                SavedVar::Ref(t) => {
+                    self.namerefs.insert(name, t);
                 }
             }
         }
@@ -878,6 +1046,11 @@ impl Shell {
     /// Thu dọn tiến trình nền đã xong / đổi trạng thái (không chặn) và in thông
     /// báo kiểu bash: `[1]+ xong: cmd`, `[1]+ đã tạm dừng: cmd`.
     pub fn reap_jobs(&mut self) {
+        // Subshell (tiến trình con sau fork) không phải cha của các job → không
+        // `waitpid` được; giữ nguyên bảng job đã kế thừa (như bash).
+        if std::process::id() as i64 != self.shell_pid as i64 {
+            return;
+        }
         for j in &mut self.jobs {
             let mut changed_to = None;
             j.pids.retain(|&pid| {
@@ -902,10 +1075,12 @@ impl Shell {
             });
             if j.pids.is_empty() {
                 j.state = JobState::Done;
-                println!("\x1b[2m[{}]+ xong: {}\x1b[0m", j.id, j.cmd);
+                if crate::jobctl::interactive() {
+                    crate::cprintln!("\x1b[2m[{}]+ xong: {}\x1b[0m", j.id, j.cmd);
+                }
             } else if let Some(state) = changed_to {
                 if state != j.state && state == JobState::Stopped {
-                    println!("\x1b[33m[{}]+ đã tạm dừng: {}\x1b[0m", j.id, j.cmd);
+                    crate::cprintln!("\x1b[33m[{}]+ đã tạm dừng: {}\x1b[0m", j.id, j.cmd);
                 }
                 j.state = state;
             }
@@ -952,7 +1127,7 @@ fn default_aliases() -> HashMap<String, String> {
     m
 }
 
-fn default_prompt_template() -> String {
+pub fn default_prompt_template() -> String {
     // {accent}{user}@{host} {path}{git} {status}{reset}
     "{accent}{cwd_short}{reset}{git} {arrow} ".to_string()
 }

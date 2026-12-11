@@ -3,6 +3,8 @@
 //! Xếp hạng = độ khớp (liên tiếp, đầu từ) + độ mới + bonus lệnh từng chạy ở
 //! thư mục hiện tại + bonus lệnh thành công. Mỗi lệnh chỉ hiện 1 lần (bản mới nhất).
 
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 use crossterm::{
     cursor,
     event::{self, Event, KeyCode, KeyEvent, KeyModifiers},

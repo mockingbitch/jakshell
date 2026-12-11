@@ -25,6 +25,9 @@ Gõ ? hoặc help bất cứ lúc nào.
   - [`--jak` — tô màu + format output](#--jak--tô-màu--format-output)
   - [`jak <…>` — tiện ích JakShell](#jak--tiện-ích-jakshell)
   - [`jak find` — tìm kiếm tự nhiên](#jak-find--tìm-kiếm-tự-nhiên)
+  - [`jak ask` / `jak fix` — trợ lý AI](#jak-ask--jak-fix--trợ-lý-ai)
+  - [`z` — nhảy thư mục theo thói quen](#z--nhảy-thư-mục-theo-thói-quen)
+  - [`jak stats` — thống kê thói quen gõ lệnh](#jak-stats--thống-kê-thói-quen-gõ-lệnh)
   - [`jak news` — tin tức + AI tóm tắt](#jak-news--tin-tức--ai-tóm-tắt)
   - [`jak git` — workflow git rút gọn](#jak-git--workflow-git-rút-gọn)
   - [`jak version` & `jak self-update`](#jak-version--jak-self-update)
@@ -33,6 +36,10 @@ Gõ ? hoặc help bất cứ lúc nào.
 - [Đo thời gian thực thi](#đo-thời-gian-thực-thi)
 - [Did-you-mean & failure hints](#did-you-mean--failure-hints)
 - [Tab completion & inline suggestions](#tab-completion--inline-suggestions)
+- [Abbreviation](#abbreviation)
+- [Hook & tích hợp terminal](#hook--tích-hợp-terminal)
+- [Tự nạp `.env` theo thư mục](#tự-nạp-env-theo-thư-mục)
+- [Thông báo khi lệnh dài chạy xong](#thông-báo-khi-lệnh-dài-chạy-xong)
 - [Ngôn ngữ](#ngôn-ngữ)
 - [`ls` tự tô màu](#ls-tự-tô-màu)
 - [Cấu hình](#cấu-hình)
@@ -47,18 +54,23 @@ Gõ ? hoặc help bất cứ lúc nào.
 ## Tính năng nổi bật
 
 - **POSIX-compatible** — pipe `|`, `&&`, `||`, `;`, `&`, `!`; mọi dạng redirect (`2>&1`, `N>&M`, `>&-`, `&>>`, `>|`, `<>`), here-doc `<<EOF` / `<<-EOF` / `<<'EOF'`, here-string `<<<`; glob, biến, tilde, quote chuẩn; `$1…$#` `$@` `$?` `$$` `$!` `$RANDOM` `${PIPESTATUS[@]}`; `set -euxa` / `-o pipefail` / `-o noclobber`.
-- **Viết script như bash** — `if/elif/else`, `for … in`, `for ((;;))`, `while/until`, `case` (`;;` `;&` `;;&`), function + `local`/`return`, `break/continue N`, `{ }` / `( )` subshell, `[[ … ]]` (glob, `=~` + `BASH_REMATCH`), `$(( ))` / `(( ))` / `let`, `${x:-…}` `${#x}` `${x##*/}` `${x//a/b}` `${x:1:3}` `${x^^}`…, brace `{a,b}` `{1..10}`, mảng `a=(…)` / `declare -A`, `read -a`, `mapfile`, `getopts`, `printf`, process substitution `<(…)`, tách từ theo `$IFS`. Chạy được script bash thật (đối chiếu tự động với bash: 207/215 case).
+- **Viết script như bash** — `if/elif/else`, `for … in`, `for ((;;))`, `while/until`, `case` (`;;` `;&` `;;&`), function + `local`/`return`, `break/continue N`, `{ }` / `( )` subshell, `[[ … ]]` (glob, `=~` + `BASH_REMATCH`), `$(( ))` / `(( ))` / `let`, `${x:-…}` `${#x}` `${x##*/}` `${x//a/b}` `${x:1:3}` `${x^^}`…, brace `{a,b}` `{1..10}`, mảng `a=(…)` / `declare -A`, `read -a`, `mapfile`, `getopts`, `printf`, process substitution `<(…)`, tách từ theo `$IFS`. Cả `select`, extglob `@(a|b)` `!(*.txt)`, nameref `declare -n`, `coproc`, `read -u`, trap `DEBUG`/`RETURN`, `$LINENO` / `$BASH_COMMAND`, `declare -f`. Chạy được script bash thật (đối chiếu tự động với bash: 253/255 case).
 - **Gõ lệnh nhiều dòng** — `for`/`if`/function/nháy/here-doc chưa xong thì Enter xuống dòng chờ gõ tiếp; cả khối lưu thành 1 entry lịch sử.
 - **`trap`** — `EXIT`, `ERR`, `INT`/`TERM`/`HUP`/`USR1`…, `trap '' SIG` bỏ qua, `trap - SIG`, `trap -p`. Cộng `pushd`/`popd`/`dirs`, `cd -P` / `CDPATH`, `umask` (cả dạng `u=rwx,g=rx`), `ulimit`, `times`.
 - **✨ Vượt bash khi gõ lệnh** — tô màu cú pháp tức thì (lệnh sai **đỏ**, đúng **xanh**, chuỗi, biến, đường dẫn có thật gạch chân); **Ctrl-R tìm fuzzy** (`gpom` → `git push origin main`) ưu tiên lệnh từng chạy ở thư mục hiện tại; **hỏi xác nhận lệnh nguy hiểm** (`rm -rf /`, `chmod -R 777 /`, `dd of=/dev/sda`, `git push -f` lên `main`, fork bomb…).
 - **Lịch sử có trí nhớ** — mỗi lệnh lưu kèm thời điểm, thư mục, exit code, thời lượng; chia sẻ ngay giữa các tab; `history --long` / `--here` / `--failed`, `HISTTIMEFORMAT`.
-- **`jaksh --check script.sh`** (= `-n`) — kiểm tra cú pháp không chạy, báo **số dòng**, cảnh báo cú pháp bash chưa hỗ trợ. Script lỗi cú pháp cũng báo đúng dòng và dừng như bash.
+- **`jaksh --check script.sh`** (= `-n`) — kiểm tra cú pháp không chạy, báo **số dòng**, cảnh báo cú pháp bash chưa hỗ trợ (`export -f`). Script lỗi cú pháp cũng báo đúng dòng và dừng như bash.
 - **Sửa lệnh trong editor** — **Ctrl-X Ctrl-E** mở dòng đang gõ trong `$EDITOR`; `fc` (sửa lệnh cũ), `fc -s cũ=mới`, `fc -l`, `history -d N`; `set -o vi` / `[ui] edit_mode = "vi"`; Tab hoàn thành `$BIẾN`.
 - **Job control như bash** — Ctrl-C chỉ dừng lệnh đang chạy, **không bao giờ giết shell**; Ctrl-Z tạm dừng → `fg` / `bg` / `jobs` / `kill %1` / `wait` / `disown`.
 - **🔒 Lịch sử an toàn** — lệnh chứa token / mật khẩu (GitHub, AWS, API key, `Authorization:`, `user:pass@`…) **không được lưu** vào lịch sử; `history --scrub` dọn những thứ đã lỡ lưu.
 - **`explain <lệnh>`** — usage / tham số / ví dụ + chú thích từng cột output thật (ls, ps, df, du, free). 70+ lệnh.
 - **`--jak`** trên `ls / ps / df / du / git status / git branch` — tô màu + format lại.
 - **`jak …`** — `clean / backup / update / find / open / sysinfo / ip / weather / news / theme / git / version / self-update / lang`.
+- **🤖 `jak ask` / `jak fix`** — mô tả bằng lời → ra lệnh shell (luôn hỏi trước khi chạy); lệnh vừa lỗi → AI giải thích + đề xuất lệnh sửa. Key Anthropic do bạn cung cấp.
+- **`z <từ khoá>`** — nhảy tới thư mục hay dùng (xếp hạng từ lịch sử lệnh, không cần cài thêm gì); **`jak stats`** — top lệnh, tỉ lệ lỗi, gợi ý alias.
+- **Abbreviation kiểu fish** — gõ `gs␣` bung thành `git status ` ngay trên dòng lệnh; lịch sử lưu lệnh thật.
+- **Hook `precmd` / `preexec` / `chpwd` + `PROMPT_COMMAND`** — các công cụ dựa trên `PROMPT_COMMAND` như direnv gắn vào được. **OSC 7 / OSC 133 / tiêu đề cửa sổ** cho terminal hiện đại (tab mới mở đúng thư mục, nhảy giữa các prompt).
+- **Tự nạp `.jakenv` / `.env` theo thư mục** (sau khi `jak trust`), **thông báo desktop** khi lệnh chạy lâu xong, **prompt phải** + **prompt thu gọn**.
 - **`jak news`** — crawl tin từ RSS uy tín rồi dùng AI (Claude) phân loại theo chủ đề + tóm tắt ý chính. Key do bạn cung cấp; thiếu key vẫn xem được tin thô.
 - **`bookmark`** — đặt tên cho lệnh dài, chạy qua `jak <name>`.
 - **Smart git prompt** — branch + dirty `*` + `↑↓` ahead/behind + stash `⚑N` + state `MERGE/REBASE`.
@@ -66,7 +78,7 @@ Gõ ? hoặc help bất cứ lúc nào.
 - **🌐 6 ngôn ngữ** — `vi / en / kr / jp / cn / th` (`jak lang <code>`).
 - **17 theme** dựng sẵn, lưu lựa chọn vĩnh viễn.
 - **CLI args** — `jaksh -c "cmd"`, `-l/--login`, `-V/--version`, script file → dùng được trong VSCode / task runner / CI.
-- **`jak version`** render CHANGELOG markdown đẹp; **`jak self-update`** = pull + rebuild 1 lệnh.
+- **`jak version`** render CHANGELOG markdown đẹp; **`jak self-update`** = tải bản dựng sẵn mới (hoặc pull + rebuild nếu cài từ source) bằng 1 lệnh.
 
 Binary release ~1.4 MB · startup ~10 ms.
 
@@ -74,7 +86,7 @@ Binary release ~1.4 MB · startup ~10 ms.
 
 ## Cài đặt
 
-**Yêu cầu**: macOS hoặc Linux. Rust sẽ tự cài nếu thiếu. Tuỳ chọn: `git / tar / curl / ripgrep` cho một số tiện ích `jak`.
+**Yêu cầu**: macOS hoặc Linux (x86_64 / arm64). Tuỳ chọn: `git / tar / curl / ripgrep` cho một số tiện ích `jak`.
 
 ### Cài nhanh bằng curl
 
@@ -82,21 +94,25 @@ Binary release ~1.4 MB · startup ~10 ms.
 curl -fsSL https://raw.githubusercontent.com/mockingbitch/jakshell/master/bootstrap.sh | bash
 ```
 
-`bootstrap.sh` clone repo về `~/.jakshell` rồi gọi `install.sh --yes` (cài Rust nếu thiếu → `cargo build --release` → copy binary vào `~/.local/bin/jaksh` → tạo config mẫu → ghi source path để `jak self-update` biết nơi pull). Cần `git` sẵn trên máy.
+`bootstrap.sh` tải **bản dựng sẵn** của bản phát hành mới nhất từ GitHub Releases (kiểm tra SHA-256) rồi đặt vào `~/.local/bin/jaksh` — **không cần Rust**, xong trong vài giây. Nếu chưa có bản dựng sẵn cho máy của bạn (hoặc glibc quá cũ), script tự chuyển sang clone repo về `~/.jakshell` và build từ source bằng `install.sh` (cài Rust nếu thiếu, cần `git`).
 
 Biến môi trường:
 
 | Biến | Mặc định | Mục đích |
 |------|----------|----------|
-| `JAKSH_DIR` | `~/.jakshell` | Thư mục clone |
-| `JAKSH_REF` | `master` | Branch/tag để checkout |
 | `PREFIX` | `~/.local/bin` | Nơi cài binary |
+| `JAKSH_VERSION_TAG` | bản mới nhất | Cài đúng một bản, vd `v1.2.0` |
+| `JAKSH_FROM_SOURCE` | `0` | `1` = luôn build từ source |
+| `JAKSH_DIR` | `~/.jakshell` | Thư mục clone (khi build từ source) |
+| `JAKSH_REF` | `master` | Branch/tag để checkout (khi build từ source) |
 
 `wget` variant:
 
 ```bash
 wget -qO- https://raw.githubusercontent.com/mockingbitch/jakshell/master/bootstrap.sh | bash
 ```
+
+Bản dựng sẵn có cho: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `aarch64-apple-darwin` (file `jaksh-<target>.tar.gz` + `.sha256` trong mỗi Release).
 
 ### Cài thủ công
 
@@ -109,8 +125,10 @@ git clone https://github.com/mockingbitch/jakshell.git && cd jakshell
 ### Cập nhật bản mới
 
 ```bash
-jak self-update             # khuyên dùng — pull + rebuild + cài lại
-# hoặc thủ công:
+jak self-update             # khuyên dùng
+# cài bằng bản dựng sẵn → tải binary mới, kiểm SHA-256, thay file đang dùng
+# cài từ source          → git pull + rebuild + cài lại
+# hoặc thủ công (bản source):
 cd ~/.jakshell && git pull --rebase && ./install.sh
 ```
 
@@ -118,9 +136,10 @@ Mở terminal mới để dùng bản vừa cập nhật.
 
 **Tự động báo bản mới:** JakShell tự kiểm tra phiên bản mới khi mở shell — việc
 gọi mạng **chạy nền** nên không làm chậm khởi động, và thông báo (nếu có bản
-mới) hiện ở lần mở kế tiếp. Khi có bản mới, shell hỏi một lần cho mỗi version:
-**có** cập nhật ngay · **để sau** (nhắc lại sau vài giờ) · **bỏ qua bản này** ·
-**không**. Tuỳ chỉnh hoặc tắt qua section `[update]` trong `~/.jakshrc.toml`
+mới) hiện ở lần mở kế tiếp dưới dạng **một dòng nhắc**, không hỏi và không chờ
+bạn gõ gì. Gõ `jak self-update` để cập nhật, hoặc `jak self-update --skip` để
+thôi nhắc về bản đó. Mỗi bản chỉ được nhắc lại sau `remind_hours` (mặc định
+24 giờ). Tuỳ chỉnh hoặc tắt qua section `[update]` trong `~/.jakshrc.toml`
 (xem [Cấu hình](#cấu-hình)).
 
 ---
@@ -201,6 +220,10 @@ Lưu ý:
 - Chỉ áp dụng cho **single command**, không pipe / không background.
 - Tự tôn trọng `theme.use_color` — theme `mono` không có ANSI.
 
+**Tắt màu:** đặt `use_color = false` trong `[theme]`, hoặc biến môi trường
+`NO_COLOR=1` ([no-color.org](https://no-color.org)), hoặc `TERM=dumb`. Khi
+output được chuyển vào pipe / file, chữ giao diện của JakShell cũng tự bỏ màu.
+
 ---
 
 ### `jak <…>` — tiện ích JakShell
@@ -211,9 +234,10 @@ jak help                    # hoặc: jak ?
 
 | Lệnh | Mô tả |
 |------|-------|
-| `jak clean [--dry]` | Xoá file tạm & cache trong `~/.cache`, `/tmp` (file bạn sở hữu) |
+| `jak clean [--dry] [--yes]` | Liệt kê file tạm **do JakShell tạo** (`$TMPDIR/jaksh-*` không còn tiến trình dùng, `~/.cache/jaksh-tmp`) rồi hỏi trước khi xoá. Không đụng cache của ứng dụng khác. Không có terminal để hỏi thì chỉ xoá khi có `--yes` |
+| `jak reload` | Nạp lại `~/.jakshrc.toml` trong phiên đang chạy (file lỗi → giữ cấu hình cũ). Đừng `source` file `.toml` — JakShell sẽ từ chối |
 | `jak backup <thư_mục>` | Nén thành `.tar.gz` với tên `<thư_mục>-YYYYMMDD-HHMMSS.tar.gz` |
-| `jak update` | Tự dò brew / port / apt / dnf / pacman / zypper / apk và chạy update + upgrade |
+| `jak update` | Cập nhật **gói hệ thống**: tự dò brew / port / apt / dnf / pacman / zypper / apk và chạy update + upgrade (có thể cần sudo). Cập nhật JakShell là `jak self-update` |
 | `jak find …` | Tìm file/thư mục/nội dung (xem mục [jak find](#jak-find--tìm-kiếm-tự-nhiên)) |
 | `jak open <path>` | Mở bằng app mặc định (`open` trên macOS, `xdg-open` trên Linux) |
 | `jak sysinfo` | OS, CPU, RAM, đĩa |
@@ -251,6 +275,45 @@ Quy tắc:
 Lệnh `find` POSIX gốc (`find . -name "*.rs"`) **vẫn dùng như bình thường** — JakShell không can thiệp.
 
 ---
+
+### `jak ask` / `jak fix` — trợ lý AI
+
+```bash
+jak ask "tìm 10 file lớn nhất trong thư mục này"
+#   du -ah . | sort -rh | head -10
+#   Liệt kê dung lượng mọi file rồi lấy 10 dòng lớn nhất.
+#   Chạy? [y] chạy   [e] sửa trước   [Enter] bỏ
+
+false-command --oops
+jak fix                     # giải thích vì sao lệnh vừa rồi lỗi + đề xuất lệnh sửa
+```
+
+- **Không bao giờ tự chạy**: luôn hỏi trước; chọn `e` để đặt lệnh lên prompt và sửa tay. Lệnh bị nhận diện là nguy hiểm (`rm -rf`, `dd`, `git push -f`…) phải gõ hẳn `chay` mới chạy. Khi stdout không phải terminal thì chỉ in lệnh.
+- `jak fix` gửi dòng lệnh lỗi + exit code; nếu cần thông báo lỗi, nó **hỏi trước** rồi mới chạy lại lệnh để lấy output (không tự chạy lại lệnh nguy hiểm). Dòng lệnh chứa token / mật khẩu không được gửi đi.
+- Cần API key Anthropic: `export ANTHROPIC_API_KEY=sk-ant-…` (ưu tiên) hoặc `[ai] api_key` trong `~/.jakshrc.toml`. Mỗi lần gọi là 1 request tính phí vào key của bạn; không có key thì lệnh chỉ báo cách bật.
+- Cấu hình: `[ai] model` (mặc định `claude-opus-5-5`), `effort` (`low`), `enabled`. Request bật sẵn `fallbacks: "default"` — khi model chính từ chối vì bộ lọc an toàn, API tự chuyển sang model dự phòng.
+
+### `z` — nhảy thư mục theo thói quen
+
+```bash
+z proj              # tới thư mục khớp "proj" bạn dùng nhiều + gần đây nhất
+z work api          # nhiều từ khoá: theo thứ tự, từ cuối khớp tên thư mục cuối
+z -l api            # chỉ liệt kê ứng viên kèm điểm
+z -                 # về thư mục trước (như cd -)
+z <Tab>             # hoàn thành từ các thư mục hay dùng
+```
+
+Điểm = số lần chạy lệnh ở thư mục đó × độ gần đây, lấy thẳng từ kho lịch sử (`history.jsonl`) — không có database riêng, dùng được ngay. `jak go` là tên khác của `z`.
+
+### `jak stats` — thống kê thói quen gõ lệnh
+
+```bash
+jak stats           # toàn bộ lịch sử
+jak stats 7         # 7 ngày gần nhất
+jak stats --here    # chỉ các lệnh chạy ở thư mục hiện tại
+```
+
+In top lệnh (gộp theo lệnh con: `git push`, `docker run`…), lệnh hay lỗi nhất, lệnh tốn thời gian nhất, thư mục làm việc nhiều nhất, phân bố theo giờ trong ngày và **gợi ý đặt tên ngắn** (bookmark / abbr) cho lệnh dài gõ lặp lại.
 
 ### `jak news` — tin tức + AI tóm tắt
 
@@ -403,6 +466,23 @@ Tốc độ: 1 lần gọi `git status --branch --porcelain=v2`, state + stash �
 
 Mã thoát hiển thị qua màu mũi tên: xanh = OK, đỏ = lỗi.
 
+**Prompt phải** — đặt `rprompt` để hiện thông tin phụ ở mép phải dòng lệnh (tự ẩn khi dòng đang gõ chạm tới):
+
+```toml
+rprompt = "{dim}{duration} {time}{reset}"
+```
+
+**Prompt thu gọn** (transient) — sau khi Enter, prompt đầy đủ của lệnh vừa chạy được thay bằng bản ngắn, để lịch sử cuộn gọn và dễ copy:
+
+```toml
+transient = "{arrow} "
+
+[ui]
+transient_prompt = true
+```
+
+Biến dùng được trong `prompt` / `rprompt` / `transient`: `{cwd}` `{cwd_short}` `{git}` `{arrow}` `{status}` `{time}` `{date}` `{duration}` (thời lượng lệnh trước) `{jobs}` (số job nền) `{user}` `{host}` và màu `{accent}` `{success}` `{error}` `{dim}` `{reset}`.
+
 ---
 
 ## Đo thời gian thực thi
@@ -423,7 +503,7 @@ Cấu hình trong `[timing]`:
 ```toml
 [timing]
 enabled = true
-threshold_ms = 0          # 0 = luôn hiện; đặt 500 nếu thấy ồn
+threshold_ms = 1000       # chỉ hiện ⏱ khi lệnh chạy ≥ 1 giây; 0 = luôn hiện
 show_status = true        # in "✗ exit N" đỏ khi exit code != 0
 ```
 
@@ -495,6 +575,101 @@ Tắt bằng `[timing] show_hint = false` trong `~/.jakshrc.toml`.
 
 **Context-aware path**: `cd Ca<Tab>` → chỉ folders (lệnh `cd / pushd / popd / rmdir / chdir`); các lệnh khác hiện cả files + folders để navigation hoạt động.
 
+**Completion theo lệnh** — dựng sẵn cho `git`, `docker`/`podman`, `ssh`/`scp`-kiểu (`Host` trong `~/.ssh/config` + `known_hosts`), `make` (target trong Makefile), `npm`/`pnpm`/`yarn`/`bun` (script trong `package.json`), `cargo`, `kill`/`pkill` (tín hiệu, tên tiến trình), `systemctl` (unit). Sau `sudo`, `man`, `which`, `time`… Tab hoàn thành tên lệnh.
+
+**Tự khai báo completion bằng TOML** — mỗi lệnh 1 file `~/.config/jaksh/completions/<lệnh>.toml` (ưu tiên hơn bản dựng sẵn):
+
+```toml
+# ~/.config/jaksh/completions/deploy.toml
+flags = ["--env", "--dry-run"]
+args = ["staging", { value = "production", desc = "máy thật" }]
+dynamic = "ls ~/apps"            # mỗi dòng stdout của lệnh này là 1 gợi ý
+
+[sub.start]                      # subcommand, lồng được nhiều cấp
+desc = "Khởi động dịch vụ"
+flags = ["--force"]
+```
+
+`jak completions` liệt kê các file đã nạp và báo lỗi cú pháp nếu có. Lệnh trong `dynamic` bị ngắt sau 1,5 giây để Tab không bao giờ treo.
+
+---
+
+## Abbreviation
+
+Giống fish: gõ từ viết tắt ở **vị trí tên lệnh** rồi nhấn dấu cách (hoặc Enter) — dòng lệnh đổi ngay thành lệnh đầy đủ. Khác alias ở chỗ bạn *nhìn thấy* lệnh thật trước khi chạy, sửa được, và lịch sử lưu lệnh thật.
+
+```toml
+# ~/.jakshrc.toml
+[abbr]
+gs = "git status"
+gco = "git checkout"
+k = "kubectl"
+```
+
+```bash
+abbr                        # liệt kê
+abbr gp git push            # thêm cho phiên này (hoặc: abbr gp="git push")
+abbr -e gp                  # xoá
+```
+
+`echo gs` không bị bung (không ở vị trí tên lệnh); sau `|`, `;`, `&&`, `(` thì có.
+
+---
+
+## Hook & tích hợp terminal
+
+| Hook | Khi nào | Khai báo |
+|------|---------|----------|
+| `precmd` | trước mỗi prompt | `PROMPT_COMMAND` (chuỗi hoặc mảng, như bash) · function `precmd` · mảng `precmd_functions` |
+| `preexec` | ngay trước khi chạy 1 dòng lệnh (`$1` = dòng lệnh) | function `preexec` · mảng `preexec_functions` |
+| `chpwd` | khi thư mục hiện tại đổi | function `chpwd` · mảng `chpwd_functions` |
+
+```bash
+# ~/.jakshrc
+chpwd() { ls; }                                  # cd xong tự ls
+preexec() { printf '%s %s\n' "$(date +%T)" "$1" >> ~/.cmdlog; }
+eval "$(direnv hook bash)"                       # direnv dùng PROMPT_COMMAND
+```
+
+`$?` của lệnh bạn vừa chạy được giữ nguyên qua mọi hook; hook lỗi chỉ in cảnh báo, không làm kẹt prompt.
+
+**Tích hợp terminal** (bật mặc định, tự tắt khi không phải terminal / `TERM=dumb` / console Linux):
+
+- **OSC 7** — báo thư mục hiện tại → tab / split mới mở đúng thư mục (iTerm2, WezTerm, kitty, GNOME Terminal, Ghostty, VS Code…).
+- **OSC 133** — đánh dấu prompt / lệnh / output + exit code → nhảy giữa các prompt, chọn nguyên output 1 lệnh, vạch đỏ cho lệnh lỗi.
+- **Tiêu đề cửa sổ** — thư mục hiện tại, hoặc lệnh đang chạy.
+
+Tắt: `[ui] terminal_integration = false` (OSC 7/133), `[ui] title = false`.
+
+---
+
+## Tự nạp `.env` theo thư mục
+
+Khi `cd` vào thư mục có `.jakenv` (hoặc `.env`), JakShell nạp các biến trong đó; rời khỏi thì gỡ ra và trả lại giá trị cũ. File gần nhất tính từ thư mục hiện tại lên các thư mục cha được dùng.
+
+```bash
+cd ~/work/api               # báo: có .env nhưng chưa được cho phép
+jak trust                   # ghi nhận nội dung file hiện tại (SHA-256) → nạp
+jak env                     # xem file đang nạp và các biến của nó
+jak untrust                 # thôi tin cậy
+```
+
+- **Phải `jak trust` trước** — và phải trust lại mỗi khi file đổi nội dung, nên một repo lạ vừa clone về không thể âm thầm đặt biến môi trường.
+- File chỉ được **đọc như dữ liệu** (cú pháp dotenv: `KEY=value`, `export KEY=…`, nháy, `${VAR}`); `$(lệnh)` không bao giờ được chạy.
+- Cấu hình: `[autoenv] enabled = true`, `files = [".jakenv", ".env"]`.
+
+---
+
+## Thông báo khi lệnh dài chạy xong
+
+Lệnh chạy từ 30 giây trở lên → khi xong JakShell rung chuông terminal và gửi thông báo desktop (`notify-send` trên Linux, `osascript` trên macOS) kèm lệnh, thời lượng và kết quả. Chương trình tương tác (`vim`, `less`, `ssh`, `top`, `man`…) và lệnh bị Ctrl-C được bỏ qua.
+
+```toml
+[ui]
+notify_after_secs = 30      # 0 = tắt
+notify_ignore = ["cargo"]   # không báo cho các lệnh này
+```
+
 ---
 
 ## Ngôn ngữ
@@ -546,8 +721,11 @@ Khác với `ls -la --jak` (full reformat + chú thích từng cột): chỉ tô
 
 ```toml
 # Prompt template. Biến: {accent} {success} {error} {dim} {reset}
-# {cwd} {cwd_short} {git} {arrow} {status}
+# {cwd} {cwd_short} {git} {arrow} {status} {time} {date} {duration} {jobs} {user} {host}
 prompt = "{accent}{cwd_short}{reset}{git} {arrow} "
+# Prompt phải (rỗng = tắt) và prompt thu gọn (cần [ui] transient_prompt = true).
+rprompt = ""
+transient = "{arrow} "
 
 [theme]
 accent = "bright_cyan"
@@ -572,7 +750,7 @@ share = false               # true = ↑ thấy cả lệnh vừa gõ ở tab kh
 
 [timing]
 enabled = true
-threshold_ms = 0
+threshold_ms = 1000
 show_status = true
 
 [greeting]
@@ -584,8 +762,7 @@ name = ""                   # rỗng = lấy $USER
 [update]
 check = true                # kiểm tra bản mới khi mở shell (gọi mạng CHẠY NỀN)
 interval_hours = 24         # tối thiểu bao nhiêu giờ giữa 2 lần gọi mạng
-remind_hours = 8            # chọn "để sau" → im bấy nhiêu giờ rồi nhắc lại
-prompt = true               # false = chỉ in 1 dòng nhắc, không hỏi tương tác
+remind_hours = 24           # đã nhắc về 1 bản mới → im bấy nhiêu giờ rồi nhắc lại
 
 [news]                      # jak news — tin tức + AI tóm tắt
 sources = [                 # danh sách link RSS (báo VN đa số có endpoint .rss)
@@ -642,6 +819,10 @@ alias ..="cd .."        # nháy kép bắt buộc khi value > 1 từ
 | `~/.config/jaksh/history` | Lịch sử định dạng cũ — chỉ được đọc 1 lần để nhập sang `history.jsonl` |
 | `~/.config/jaksh/bookmarks.toml` | Bookmark do `bookmark` quản lý |
 | `~/.config/jaksh/news-cache.json` | Cache tin tức của `jak news` (có TTL) |
+| `~/.config/jaksh/completions/<lệnh>.toml` | Tab completion tự khai báo |
+| `~/.config/jaksh/trusted-env.json` | Các file `.jakenv` / `.env` đã `jak trust` (đường dẫn → SHA-256) |
+| `~/.config/jaksh/install-method` | `binary` hoặc `source` — `jak self-update` dựa vào đây |
+| `~/.config/jaksh/source-path` | Nơi clone repo (chỉ khi cài từ source) |
 
 ---
 
@@ -723,8 +904,9 @@ gh release create vX.Y.Z --notes-file CHANGELOG.md
 JakShell/
 ├── Cargo.toml           # package + dependencies
 ├── build.rs             # nhúng version từ git vào binary
-├── bootstrap.sh         # one-liner curl install (clone + run install.sh)
+├── bootstrap.sh         # one-liner curl install (tải bản dựng sẵn; không có thì build từ source)
 ├── install.sh           # build + cài đặt vào ~/.local/bin
+├── .github/workflows/   # ci.yml (test Linux + macOS) · release.yml (binary 4 target khi đẩy tag)
 ├── README.md
 ├── LICENSE
 ├── examples/
@@ -757,6 +939,15 @@ JakShell/
     ├── pretty.rs        # --jak prettifier (ls/ps/df/du/git)
     ├── jak.rs           # jak <subcommand> router + utilities
     ├── findcmd.rs       # `jak find` backend (file/dir/text/big/recent/empty)
+    ├── ai.rs            # jak ask / jak fix (Claude API)
+    ├── zjump.rs         # z / jak go — nhảy thư mục theo frecency
+    ├── stats.rs         # jak stats
+    ├── abbr.rs          # Abbreviation kiểu fish
+    ├── hooks.rs         # precmd / preexec / chpwd / PROMPT_COMMAND
+    ├── term.rs          # OSC 7 / OSC 133 / tiêu đề, prompt phải, prompt thu gọn
+    ├── autoenv.rs       # Tự nạp .jakenv / .env + jak trust
+    ├── notify.rs        # Thông báo khi lệnh dài chạy xong
+    ├── compspec.rs      # Completion theo lệnh (dựng sẵn + file TOML)
     └── bookmark.rs      # bookmark builtin + storage
 ```
 

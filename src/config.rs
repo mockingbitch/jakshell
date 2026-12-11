@@ -3,6 +3,8 @@ use serde::Deserialize;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 use crate::shell::Shell;
 
 #[derive(Debug, Default, Deserialize)]
@@ -23,6 +25,16 @@ struct RcConfig {
     update: Option<crate::shell::UpdateConfig>,
     #[serde(default)]
     news: Option<crate::shell::NewsConfig>,
+    #[serde(default)]
+    rprompt: Option<String>,
+    #[serde(default)]
+    transient: Option<String>,
+    #[serde(default)]
+    ai: Option<crate::shell::AiConfig>,
+    #[serde(default)]
+    autoenv: Option<crate::shell::AutoenvConfig>,
+    #[serde(default)]
+    abbr: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     aliases: std::collections::HashMap<String, String>,
     #[serde(default)]
@@ -100,6 +112,12 @@ fn load_login_profile(shell: &Rc<RefCell<Shell>>) {
 }
 
 pub fn load(shell: &Rc<RefCell<Shell>>) -> Result<()> {
+    let r = load_inner(shell);
+    crate::term::refresh_color(&shell.borrow());
+    r
+}
+
+fn load_inner(shell: &Rc<RefCell<Shell>>) -> Result<()> {
     if is_login_shell() {
         load_login_profile(shell);
     }
@@ -107,39 +125,7 @@ pub fn load(shell: &Rc<RefCell<Shell>>) -> Result<()> {
     if toml_path.exists() {
         let content = std::fs::read_to_string(&toml_path)?;
         let cfg: RcConfig = toml::from_str(&content)?;
-        if let Some(prompt) = cfg.prompt {
-            shell.borrow_mut().prompt_template = prompt;
-        }
-        if let Some(theme) = cfg.theme {
-            shell.borrow_mut().theme = theme;
-        }
-        if let Some(timing) = cfg.timing {
-            shell.borrow_mut().timing = timing;
-        }
-        if let Some(greeting) = cfg.greeting {
-            shell.borrow_mut().greeting = greeting;
-        }
-        if let Some(ui) = cfg.ui {
-            shell.borrow_mut().ui = ui;
-        }
-        if let Some(history) = cfg.history {
-            shell.borrow_mut().history_cfg = history;
-        }
-        if let Some(update) = cfg.update {
-            shell.borrow_mut().update = update;
-        }
-        if let Some(news) = cfg.news {
-            shell.borrow_mut().news = news;
-        }
-        for (k, v) in cfg.aliases {
-            shell.borrow_mut().aliases.insert(k, v);
-        }
-        for (k, v) in cfg.env {
-            // Mục [env] là biến môi trường → export cho lệnh con.
-            if let Err(e) = shell.borrow_mut().export_var(&k, Some(&v)) {
-                eprintln!("jaksh: [env] {e}");
-            }
-        }
+        apply_toml(shell, cfg);
     }
 
     let script_path = shell.borrow().rc_script_path();
@@ -148,16 +134,96 @@ pub fn load(shell: &Rc<RefCell<Shell>>) -> Result<()> {
         run_rc(shell, &content)?;
     }
 
-    // Theme đã lưu qua `jak theme <name>` được áp CUỐI cùng (last-wins).
+    // Theme (`jak theme`) và ngôn ngữ (`jak lang`) đã lưu được áp CUỐI cùng.
+    apply_saved_choices(shell);
+    Ok(())
+}
+
+/// Áp `~/.jakshrc.toml` đã parse. Mục nào không có trong file → giá trị mặc
+/// định (để `jak reload` sau khi xoá một mục thì mục đó trở về mặc định).
+/// alias / abbr / env chỉ được thêm hoặc ghi đè, không xoá.
+fn apply_toml(shell: &Rc<RefCell<Shell>>, cfg: RcConfig) {
+    {
+        let mut sh = shell.borrow_mut();
+        sh.prompt_template = cfg.prompt.unwrap_or_else(crate::shell::default_prompt_template);
+        sh.theme = cfg.theme.unwrap_or_default();
+        sh.timing = cfg.timing.unwrap_or_default();
+        sh.greeting = cfg.greeting.unwrap_or_default();
+        sh.ui = cfg.ui.unwrap_or_default();
+        sh.history_cfg = cfg.history.unwrap_or_default();
+        sh.update = cfg.update.unwrap_or_default();
+        sh.news = cfg.news.unwrap_or_default();
+        sh.rprompt_template = cfg.rprompt.unwrap_or_default();
+        sh.transient_template = cfg.transient.unwrap_or_else(|| "{arrow} ".into());
+        sh.ai = cfg.ai.unwrap_or_default();
+        sh.autoenv = cfg.autoenv.unwrap_or_default();
+        sh.abbrs.extend(cfg.abbr);
+        for (k, v) in cfg.aliases {
+            sh.aliases.insert(k, v);
+        }
+    }
+    for (k, v) in cfg.env {
+        // Mục [env] là biến môi trường → export cho lệnh con.
+        if let Err(e) = shell.borrow_mut().export_var(&k, Some(&v)) {
+            eprintln!("jaksh: [env] {e}");
+        }
+    }
+}
+
+/// Theme lưu bằng `jak theme <tên>` và ngôn ngữ `jak lang` thắng file cấu hình.
+fn apply_saved_choices(shell: &Rc<RefCell<Shell>>) {
     if let Some(name) = crate::jak::saved_theme_name() {
         if let Some(t) = crate::theme::by_name(&name) {
             shell.borrow_mut().theme = t;
         }
     }
-
-    // Ngôn ngữ đã chọn qua `jak lang <code>`.
     crate::i18n::load_from_disk();
-    Ok(())
+}
+
+fn tilde(path: &std::path::Path) -> String {
+    let p = path.display().to_string();
+    match dirs::home_dir().map(|h| h.display().to_string()) {
+        Some(h) if p.starts_with(&h) => format!("~{}", &p[h.len()..]),
+        _ => p,
+    }
+}
+
+/// `jak reload`: đọc lại `~/.jakshrc.toml` trong phiên đang chạy. File lỗi →
+/// báo lỗi và giữ nguyên cấu hình đang dùng. `~/.jakshrc` (script) không chạy lại.
+pub fn reload(shell: &Rc<RefCell<Shell>>) -> i32 {
+    let (toml_path, script_path) = {
+        let sh = shell.borrow();
+        (sh.rc_toml_path(), sh.rc_script_path())
+    };
+    let f = tilde(&toml_path);
+    let cfg = if toml_path.exists() {
+        let parsed = std::fs::read_to_string(&toml_path)
+            .map_err(anyhow::Error::from)
+            .and_then(|c| toml::from_str::<RcConfig>(&c).map_err(anyhow::Error::from));
+        match parsed {
+            Ok(cfg) => Some(cfg),
+            Err(e) => {
+                eprintln!("\x1b[31m{}\x1b[0m", crate::i18n::t("reload.error").replace("{F}", &f));
+                eprintln!("{}", e.to_string().trim_end());
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let found = cfg.is_some();
+    apply_toml(shell, cfg.unwrap_or_default());
+    apply_saved_choices(shell);
+    crate::term::refresh_color(&shell.borrow());
+    if found {
+        println!("\x1b[32m{}\x1b[0m", crate::i18n::t("reload.done").replace("{F}", &f));
+    } else {
+        println!("{}", crate::i18n::t("reload.missing").replace("{F}", &f));
+    }
+    if script_path.exists() {
+        println!("\x1b[2m{}\x1b[0m", crate::i18n::t("reload.script_note").replace("{F}", &tilde(&script_path)));
+    }
+    0
 }
 
 /// Chạy nội dung script (`source`, file script, stdin). Lỗi cú pháp: chạy các
@@ -176,14 +242,24 @@ fn run_rc(shell: &Rc<RefCell<Shell>>, content: &str) -> Result<i32> {
 fn run_source(shell: &Rc<RefCell<Shell>>, content: &str, tolerant: bool) -> Result<i32> {
     let content = crate::check::blank_shebang(content);
     // Đường nhanh: cả file hợp lệ → parse 1 lượt.
-    if let Ok(ast) = crate::lexer::tokenize(&content).and_then(|t| crate::parser::parse(&t)) {
+    // Số dòng tính từ đầu file này; xong thì trả lại gốc của nơi gọi.
+    let saved_base = crate::lexer::set_line_base(0);
+    let saved_line = shell.borrow().lineno;
+    let r = run_source_inner(shell, &content, tolerant);
+    crate::lexer::set_line_base(saved_base);
+    shell.borrow_mut().lineno = saved_line;
+    r
+}
+
+fn run_source_inner(shell: &Rc<RefCell<Shell>>, content: &str, tolerant: bool) -> Result<i32> {
+    if let Ok(ast) = crate::lexer::tokenize(content).and_then(|t| crate::parser::parse(&t)) {
         return crate::executor::execute(shell, &ast);
     }
     let mut code = 0;
-    for block in crate::check::blocks(&content) {
+    for block in crate::check::blocks(content) {
         match block {
             crate::check::Block::Code(line, text) => {
-                shell.borrow_mut().env.insert("LINENO".into(), line.to_string());
+                crate::lexer::set_line_base(line as u32 - 1);
                 let ast = crate::lexer::tokenize(&text).and_then(|t| crate::parser::parse(&t))?;
                 code = crate::executor::execute(shell, &ast)?;
                 if shell.borrow().flow != crate::shell::Flow::Normal {
@@ -199,7 +275,6 @@ fn run_source(shell: &Rc<RefCell<Shell>>, content: &str, tolerant: bool) -> Resu
             }
         }
     }
-    shell.borrow_mut().env.remove("LINENO");
     Ok(code)
 }
 

@@ -344,6 +344,10 @@ fn param_value(shell: &Rc<RefCell<Shell>>, p: &ParamExpr, in_dq: bool) -> Result
             return Ok(Value::Scalar(Some(n.to_string())));
         }
         ParamOp::Indirect => {
+            // `${!ref}` với nameref = tên biến đích.
+            if let Some(t) = shell.borrow().namerefs.get(&p.name) {
+                return Ok(Value::Scalar(Some(t.clone())));
+            }
             let target = shell.borrow().get_var(&p.name).unwrap_or_default();
             if target.is_empty() {
                 return Ok(Value::Scalar(None));
@@ -565,10 +569,38 @@ fn glob_field(shell: &Rc<RefCell<Shell>>, f: Field) -> Result<Vec<String>> {
     let has_meta = f
         .segs
         .iter()
-        .any(|s| s.kind != Kind::Quoted && s.text.chars().any(|c| matches!(c, '*' | '?' | '[')));
+        .any(|s| s.kind != Kind::Quoted && (s.text.chars().any(|c| matches!(c, '*' | '?' | '[')) || has_extglob(&s.text)));
     let text = f.text();
     if !has_meta || shell.borrow().opts.noglob {
         return Ok(vec![text]);
+    }
+    if shell.borrow().shopts.extglob && f.segs.iter().any(|s| s.kind != Kind::Quoted && has_extglob(&s.text)) {
+        let mut pattern = String::new();
+        for seg in &f.segs {
+            if seg.kind == Kind::Quoted {
+                for c in seg.text.chars() {
+                    if matches!(c, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|') {
+                        pattern.push('\\');
+                    }
+                    pattern.push(c);
+                }
+            } else {
+                pattern.push_str(&seg.text);
+            }
+        }
+        let (dotglob, nullglob, nocase, failglob) = {
+            let sh = shell.borrow();
+            (sh.shopts.dotglob, sh.shopts.nullglob, sh.shopts.nocaseglob, sh.shopts.failglob)
+        };
+        let mut matches = ext_glob(&pattern, dotglob, nocase);
+        if matches.is_empty() {
+            if failglob {
+                return Err(anyhow!("không có file khớp: {}", text));
+            }
+            return Ok(if nullglob { vec![] } else { vec![text] });
+        }
+        matches.sort();
+        return Ok(matches);
     }
     let mut pattern = String::new();
     for seg in &f.segs {
@@ -803,7 +835,171 @@ fn brace_range(s: &str) -> Option<Vec<String>> {
 pub fn fnmatch(pattern: &str, text: &str, nocase: bool) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    if has_extglob(pattern) {
+        return ext_match(&p, &t, nocase);
+    }
     match_from(&p, 0, &t, 0, nocase)
+}
+
+/// Pattern có cụm extglob `?(…)` `*(…)` `+(…)` `@(…)` `!(…)`?
+pub fn has_extglob(pattern: &str) -> bool {
+    let b = pattern.as_bytes();
+    (1..b.len()).any(|i| b[i] == b'(' && matches!(b[i - 1], b'?' | b'*' | b'+' | b'@' | b'!') && (i < 2 || b[i - 2] != b'\\'))
+}
+
+/// `)` khớp với `(` tại `p[open]`.
+fn ext_close(p: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    let mut i = open;
+    while i < p.len() {
+        match p[i] {
+            '\\' => i += 1,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Tách các nhánh `a|b|c` ở tầng ngoài cùng.
+fn ext_alts(p: &[char]) -> Vec<&[char]> {
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut start = 0;
+    let mut i = 0;
+    while i < p.len() {
+        match p[i] {
+            '\\' => i += 1,
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '|' if depth == 0 => {
+                out.push(&p[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&p[start..]);
+    out
+}
+
+/// Khớp pattern có extglob (đệ quy, quay lui). Pattern shell ngắn nên đủ nhanh.
+fn ext_match(p: &[char], t: &[char], nocase: bool) -> bool {
+    let Some(&c) = p.first() else { return t.is_empty() };
+    if matches!(c, '?' | '*' | '+' | '@' | '!') && p.get(1) == Some(&'(') {
+        if let Some(close) = ext_close(p, 1) {
+            let alts = ext_alts(&p[2..close]);
+            let rest = &p[close + 1..];
+            let any = |text: &[char]| alts.iter().any(|a| ext_match(a, text, nocase));
+            return match c {
+                '@' => (0..=t.len()).any(|k| any(&t[..k]) && ext_match(rest, &t[k..], nocase)),
+                '?' => ext_match(rest, t, nocase) || (1..=t.len()).any(|k| any(&t[..k]) && ext_match(rest, &t[k..], nocase)),
+                '*' => ext_match(rest, t, nocase) || (1..=t.len()).any(|k| any(&t[..k]) && ext_match(p, &t[k..], nocase)),
+                '+' => (1..=t.len()).any(|k| any(&t[..k]) && (ext_match(rest, &t[k..], nocase) || ext_match(p, &t[k..], nocase))),
+                _ => (0..=t.len()).any(|k| !any(&t[..k]) && ext_match(rest, &t[k..], nocase)),
+            };
+        }
+    }
+    match c {
+        '*' => (0..=t.len()).any(|k| ext_match(&p[1..], &t[k..], nocase)),
+        '?' => !t.is_empty() && ext_match(&p[1..], &t[1..], nocase),
+        '[' => match t.first().and_then(|tc| match_class(p, 0, *tc, nocase)) {
+            Some((matched, next)) => matched && ext_match(&p[next..], &t[1..], nocase),
+            None => t.first().is_some_and(|tc| eq_char('[', *tc, nocase)) && ext_match(&p[1..], &t[1..], nocase),
+        },
+        '\\' if p.len() > 1 => t.first().is_some_and(|tc| eq_char(p[1], *tc, nocase)) && ext_match(&p[2..], &t[1..], nocase),
+        _ => t.first().is_some_and(|tc| eq_char(c, *tc, nocase)) && ext_match(&p[1..], &t[1..], nocase),
+    }
+}
+
+/// Glob có extglob: tự duyệt thư mục, mỗi thành phần đường dẫn khớp bằng `fnmatch`.
+fn ext_glob(pattern: &str, dotglob: bool, nocase: bool) -> Vec<String> {
+    // Tách theo `/` ở ngoài ngoặc.
+    let mut comps: Vec<String> = vec![String::new()];
+    let mut depth = 0;
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                comps.last_mut().unwrap().push(c);
+                if let Some(n) = chars.next() {
+                    comps.last_mut().unwrap().push(n);
+                }
+                continue;
+            }
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            '/' if depth == 0 => {
+                comps.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        comps.last_mut().unwrap().push(c);
+    }
+    let absolute = pattern.starts_with('/');
+    let mut found: Vec<String> = vec![if absolute { "/".into() } else { String::new() }];
+    let n = comps.len();
+    for (i, comp) in comps.iter().enumerate() {
+        if comp.is_empty() {
+            // `//` hoặc `/` cuối: chỉ giữ thư mục.
+            if i + 1 == n && i > 0 {
+                found = found.into_iter().filter(|p| std::path::Path::new(p).is_dir()).map(|p| format!("{}/", p.trim_end_matches('/'))).collect();
+            }
+            continue;
+        }
+        let is_pattern = has_extglob(comp) || comp.chars().any(|c| matches!(c, '*' | '?' | '['));
+        let mut next = Vec::new();
+        for base in &found {
+            let join = |name: &str| {
+                if base.is_empty() {
+                    name.to_string()
+                } else if base.ends_with('/') {
+                    format!("{}{}", base, name)
+                } else {
+                    format!("{}/{}", base, name)
+                }
+            };
+            if !is_pattern {
+                // Thành phần nguyên văn: bỏ escape rồi nối.
+                let mut lit = String::new();
+                let mut it = comp.chars();
+                while let Some(c) = it.next() {
+                    lit.push(if c == '\\' { it.next().unwrap_or(c) } else { c });
+                }
+                let path = join(&lit);
+                if std::path::Path::new(&path).symlink_metadata().is_ok() {
+                    next.push(path);
+                }
+                continue;
+            }
+            let dir = if base.is_empty() { ".".to_string() } else { base.clone() };
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') && !dotglob && !comp.starts_with('.') {
+                    continue;
+                }
+                if fnmatch(comp, &name, nocase) {
+                    next.push(join(&name));
+                }
+            }
+        }
+        found = next;
+        if found.is_empty() {
+            break;
+        }
+    }
+    found.retain(|p| !p.is_empty() && p != "/" || pattern == "/");
+    found
 }
 
 fn eq_char(a: char, b: char, nocase: bool) -> bool {

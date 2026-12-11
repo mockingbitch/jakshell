@@ -1,6 +1,8 @@
 //! Banner thông tin JakShell — in ở đầu các lệnh trợ giúp (`?`, `jak`, `explain`).
 
 /// In banner gồm: tên + version + tagline + URL repo + danh sách tính năng chính.
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 pub fn print_banner() {
     let bold = "\x1b[1m";
     let cyan = "\x1b[36m";

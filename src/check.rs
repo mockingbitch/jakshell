@@ -2,6 +2,8 @@
 //! báo lỗi kèm số dòng và cảnh báo cú pháp bash mà jaksh chưa hỗ trợ.
 
 /// 1 vấn đề: (số dòng, là lỗi hay chỉ cảnh báo, thông điệp).
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 pub type Issue = (usize, bool, String);
 
 fn is_incomplete(e: &anyhow::Error) -> bool {
@@ -119,27 +121,9 @@ fn unsupported(content: &str) -> Vec<(usize, String)> {
         if trimmed.starts_with('#') {
             continue;
         }
-        let first = trimmed.split_whitespace().next().unwrap_or("");
-        match first {
-            "select" => out.push((n + 1, "`select` chưa được hỗ trợ".to_string())),
-            "coproc" => out.push((n + 1, "`coproc` chưa được hỗ trợ".to_string())),
-            _ => {}
-        }
-        for pat in ["@(", "!(", "+(", "*(", "?("] {
-            // `$(`, `$((` không phải extglob.
-            if code.match_indices(pat).any(|(i, _)| i == 0 || !code[..i].ends_with('$')) && !code.contains("$((") {
-                if pat != "*(" && pat != "?(" || code.contains(&format!(" {}", pat)) {
-                    out.push((n + 1, format!("extglob `{}…)` chưa được hỗ trợ", pat)));
-                    break;
-                }
-            }
-        }
         let words: Vec<&str> = trimmed.split_whitespace().collect();
-        if matches!(first, "declare" | "local" | "typeset") && words.iter().any(|w| w.starts_with('-') && w.contains('n')) {
-            out.push((n + 1, "nameref (`declare -n`) chưa được hỗ trợ".to_string()));
-        }
-        if first == "trap" && words.iter().any(|w| matches!(*w, "DEBUG" | "RETURN")) {
-            out.push((n + 1, "trap DEBUG / RETURN được nhận nhưng chưa chạy".to_string()));
+        if words.first() == Some(&"export") && words.iter().any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('f')) {
+            out.push((n + 1, "`export -f` (export function) chưa được hỗ trợ".to_string()));
         }
     }
     out
@@ -209,9 +193,16 @@ mod tests {
 
     #[test]
     fn warns_unsupported() {
-        let issues = check("select x in a b; do :; done\nls @(a|b)\necho $(date) $((1+2))\n");
+        let issues = check("export -f helper\nexport PATH\n");
         let lines: Vec<usize> = issues.iter().filter(|i| !i.1).map(|i| i.0).collect();
-        assert!(lines.contains(&1) && lines.contains(&2) && !lines.contains(&3), "{issues:?}");
+        assert_eq!(lines, vec![1], "{issues:?}");
+    }
+
+    #[test]
+    fn newer_bash_syntax_is_accepted() {
+        // Từng bị cảnh báo "chưa hỗ trợ" — giờ chạy được.
+        let src = "select x in a b; do :; done\nls @(a|b) !(c)\ndeclare -n ref=x\ncoproc cat\ntrap 'echo' DEBUG\necho $(date) $((1+2))\n";
+        assert!(check(src).is_empty(), "{:?}", check(src));
     }
 }
 

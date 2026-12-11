@@ -11,6 +11,8 @@
 //! `<pattern>` hỗ trợ glob (* ? [abc]) hoặc substring case-insensitive.
 //! `in` có thể viết là `trong`. Đường dẫn hỗ trợ `~`.
 
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

@@ -7,6 +7,51 @@ tuân thủ [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [v1.2.0] — Trợ lý AI, bản dựng sẵn, và những thứ còn thiếu so với zsh / fish
+
+Bản này lấp các khoảng trống lớn nhất khi dùng jaksh hằng ngày: cài không cần Rust, nhảy thư mục, abbreviation, hook cho direnv, tích hợp terminal, và trợ lý AI ngay trong shell. Đối chiếu tự động với bash: **253/255** case khớp.
+
+### Đã thêm
+
+- **Bản dựng sẵn** — mỗi bản phát hành có binary cho Linux và macOS (x86_64 + arm64) kèm SHA-256. `bootstrap.sh` tải binary thay vì build (không cần Rust, vài giây là xong; chưa có bản cho máy của bạn thì tự build từ source như cũ). `jak self-update` trên bản cài bằng binary tải bản mới, kiểm SHA-256 rồi thay file đang dùng.
+- **🤖 `jak ask "<mô tả>"`** — mô tả bằng lời → lệnh shell kèm giải thích. Luôn hỏi trước khi chạy; `e` để đặt lên prompt và sửa; lệnh nguy hiểm phải gõ đúng từ xác nhận (`chay` khi dùng tiếng Việt, `run` với ngôn ngữ khác) mới chạy; sau câu hỏi luôn báo đã chạy hay đã huỷ.
+- **🤖 `jak fix`** — giải thích vì sao lệnh vừa chạy bị lỗi và đề xuất lệnh sửa. Kiểm tra API key trước tiên; hỏi trước khi chạy lại lệnh để lấy thông báo lỗi (mặc định **không**); không gửi dòng lệnh chứa token / mật khẩu.
+  Cả hai cần API key Anthropic (`ANTHROPIC_API_KEY` hoặc `[ai] api_key`); cấu hình ở `[ai]` (`model` mặc định `claude-opus-5-5`, `effort`).
+- **`z <từ khoá>`** (= `jak go`) — nhảy tới thư mục hay dùng, xếp hạng theo tần suất + độ gần đây lấy từ lịch sử lệnh; `z -l`, `z -`, Tab.
+- **`jak stats [ngày] [--here]`** — top lệnh, lệnh hay lỗi, lệnh tốn thời gian, thư mục làm việc nhiều, phân bố theo giờ, gợi ý đặt tên ngắn.
+- **Abbreviation kiểu fish** — `[abbr]` trong `~/.jakshrc.toml` hoặc lệnh `abbr`; gõ `gs␣` bung thành `git status ` ngay trên dòng lệnh.
+- **Hook** `precmd` / `preexec` / `chpwd` (function hoặc mảng `*_functions`) và `PROMPT_COMMAND` — các công cụ dựa trên `PROMPT_COMMAND` như direnv gắn vào được.
+- **Tích hợp terminal** — OSC 7 (thư mục hiện tại), OSC 133 (đánh dấu prompt / output / exit code), tiêu đề cửa sổ.
+- **Prompt phải** (`rprompt`) và **prompt thu gọn** (`transient` + `[ui] transient_prompt`); biến mới `{time}` `{date}` `{duration}` `{jobs}` `{user}` `{host}`.
+- **Tự nạp `.jakenv` / `.env` theo thư mục** — chỉ sau `jak trust` (và phải trust lại khi file đổi); file được đọc như dữ liệu, không chạy lệnh. `jak env`, `jak untrust`.
+- **Thông báo desktop** khi lệnh chạy từ 30 giây trở lên kết thúc (`[ui] notify_after_secs`, `0` = tắt; `notify_ignore`).
+- **Tab completion theo lệnh** — `ssh` (host), `make` (target), `npm` / `pnpm` / `yarn` / `bun` (script), `cargo`, `kill` / `pkill`, `systemctl`; tên lệnh sau `sudo` / `man` / `which`…; **tự khai báo bằng TOML** ở `~/.config/jaksh/completions/<lệnh>.toml` (`jak completions`).
+- **Tương thích bash** — `select`; extglob `?(…)` `*(…)` `+(…)` `@(…)` `!(…)`; nameref (`declare -n`, `local -n`, `unset -n`); `coproc`; `read -u`; trap `DEBUG` (kèm `$BASH_COMMAND`) và `RETURN`, `set -T`; `$LINENO` đúng theo dòng trong file; `declare -f` in lại thân function.
+- **`jak reload`** — nạp lại `~/.jakshrc.toml` mà không cần mở shell mới; file lỗi thì báo dòng lỗi và giữ cấu hình đang dùng.
+- **`jak self-update --skip`** — thôi nhắc về bản mới vừa thấy (chỉ nhắc lại khi có bản mới hơn nữa).
+- **Tắt màu đúng chuẩn** — `NO_COLOR`, `[theme] use_color = false` và `TERM=dumb` tắt màu ở mọi chữ giao diện của JakShell (prompt, gợi ý, danh sách Tab, `jak …`, `explain`…); output chuyển vào pipe / file cũng tự bỏ màu. Output của chương trình khác và `echo -e` giữ nguyên.
+- **CI** — GitHub Actions chạy `cargo test` + toàn bộ bộ so sánh với bash trên Linux và macOS cho mỗi push / pull request.
+
+### Thay đổi
+
+- **`jak clean` chỉ dọn file tạm của JakShell** (`$TMPDIR/jaksh-*` không còn tiến trình nào dùng, `~/.cache/jaksh-tmp`), liệt kê trước rồi hỏi `[y/N]`; không có terminal thì cần `--yes`. Trước đây lệnh này xoá **mọi** file của bạn trong `/tmp` và `~/.cache` — kể cả socket của VS Code / trình duyệt và dữ liệu của chương trình khác đang chạy — mà không hỏi.
+- **Thông báo bản mới chỉ còn 1 dòng**, không hỏi và không chờ nhập lúc mở shell (trước đây câu hỏi có thể nuốt mất lệnh bạn gõ sẵn), và chỉ đúng lệnh `jak self-update` (trước đây chỉ nhầm sang `jak update` — lệnh nâng cấp gói hệ thống bằng sudo). `[update] prompt` không còn tác dụng; `remind_hours` mặc định 24.
+- **Phiên bản lấy theo `Cargo.toml`** khi tag git trên máy cũ hơn (`v1.2.0-dev-g<hash>`), nên không còn hiện số cũ và mời "cập nhật" xuống bản thấp hơn.
+- **Bớt ồn:** `[timing] threshold_ms` mặc định 1000 — chỉ hiện ⏱ cho lệnh chạy từ 1 giây; lệnh lỗi chạy nhanh vẫn báo `✗ exit N`.
+- Gợi ý khi lệnh lỗi: câu "Thử: … --help hoặc man …" được dịch đủ 6 ngôn ngữ (trước đây chữ "hoặc" luôn là tiếng Việt), theo alias tới lệnh thật, và không còn gợi ý `man` cho builtin / function / `jak`.
+- `source` / `.` một file `.toml` bị từ chối kèm hướng dẫn dùng `jak reload` — chạy file cấu hình như script sẽ thực thi các alias trong đó.
+
+### Đã sửa
+
+- `jobs` trong pipeline (`jobs | grep …`) báo mọi job là đã xong.
+- Script và `jaksh -c` in `[1]+ xong: …` khi job nền kết thúc (bash chỉ báo ở chế độ tương tác).
+
+### Giới hạn đã biết
+
+- trap `DEBUG` chưa chạy trước `for` / `case` / `[[ ]]` / `(( ))`; `$biến` bên trong ngoặc extglob không được expand; nameref trỏ tới `arr[i]` chưa hỗ trợ; `export -f` chưa có.
+
+---
+
 ## [v1.1.3] — Sửa lỗi treo khi mở shell trên macOS
 
 ### Đã sửa

@@ -103,7 +103,7 @@ pub fn execute(shell: &Rc<RefCell<Shell>>, prog: &Program) -> Result<i32> {
 
 fn report_error(e: &anyhow::Error) {
     if unsafe { libc::isatty(libc::STDERR_FILENO) } == 1 {
-        eprintln!("\x1b[31mjaksh: {e}\x1b[0m");
+        crate::ceprintln!("\x1b[31mjaksh: {e}\x1b[0m");
     } else {
         eprintln!("jaksh: {e}");
     }
@@ -212,7 +212,7 @@ fn run_background(shell: &Rc<RefCell<Shell>>, pipeline: &Pipeline) -> Result<i32
     sh.last_bg_pid = Some(pid);
     let id = sh.add_job(pid, vec![pid], command_label(cmd));
     if crate::jobctl::interactive() {
-        println!("\x1b[2m[{}] {}\x1b[0m", id, pid);
+        crate::cprintln!("\x1b[2m[{}] {}\x1b[0m", id, pid);
     }
     Ok(0)
 }
@@ -226,12 +226,14 @@ fn command_label(cmd: &Command) -> String {
             Compound::Subshell(_) => "( … )".into(),
             Compound::If(..) => "if …".into(),
             Compound::For { .. } | Compound::ArithFor { .. } => "for …".into(),
+            Compound::Select { .. } => "select …".into(),
+            Compound::Coproc { ref name, .. } => format!("coproc {}", name),
             Compound::While { until, .. } => if until { "until …" } else { "while …" }.into(),
             Compound::Case { .. } => "case …".into(),
             Compound::Cond(_) => "[[ … ]]".into(),
             Compound::Arith(ref e) => format!("(({}))", e),
         },
-        Command::FuncDef(n, _) => format!("{}()", n),
+        Command::FuncDef(n, ..) => format!("{}()", n),
     }
 }
 
@@ -248,7 +250,13 @@ pub fn run_command(shell: &Rc<RefCell<Shell>>, cmd: &Command, exec_last: bool) -
             let _guard = crate::redirect::apply_in_process(crate::redirect::plan(shell, redirects)?)?;
             run_compound(shell, c)
         }
-        Command::FuncDef(name, body) => {
+        Command::FuncDef(name, body, source) => {
+            let mut sh = shell.borrow_mut();
+            match source {
+                Some(src) => sh.function_sources.insert(name.clone(), Rc::clone(src)),
+                None => sh.function_sources.remove(name),
+            };
+            drop(sh);
             shell.borrow_mut().functions.insert(name.clone(), Rc::clone(body));
             Ok(0)
         }
@@ -288,6 +296,29 @@ fn loop_should_exit(shell: &Rc<RefCell<Shell>>) -> bool {
             }
         }
         Flow::Return => true,
+    }
+}
+
+/// Đọc 1 dòng từ stdin, từng byte (không đọc lố sang dữ liệu của lệnh sau).
+/// `None` khi EOF mà chưa có gì, hoặc bị Ctrl-C.
+fn read_stdin_line() -> Option<String> {
+    let mut bytes = Vec::new();
+    loop {
+        let mut b = [0u8; 1];
+        let n = unsafe { libc::read(0, b.as_mut_ptr() as *mut libc::c_void, 1) };
+        if crate::jobctl::interrupted() {
+            return None;
+        }
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if n <= 0 {
+            return (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned());
+        }
+        if b[0] == b'\n' {
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+        bytes.push(b[0]);
     }
 }
 
@@ -353,6 +384,79 @@ fn run_compound(shell: &Rc<RefCell<Shell>>, c: &Compound) -> Result<i32> {
                     break;
                 }
             }
+            Ok(code)
+        }
+        Compound::Coproc { name, body } => {
+            // 2 pipe: shell ghi → stdin của lệnh, stdout của lệnh → shell đọc.
+            let (in_read, in_write) = os_pipe()?;
+            let (out_read, out_write) = os_pipe()?;
+            let (child_in, child_out) = (in_read.as_raw_fd(), out_write.as_raw_fd());
+            let label = format!("coproc {}", name);
+            let pid = fork_child(
+                shell,
+                0,
+                false,
+                ChildKind::Job,
+                move || unsafe {
+                    libc::dup2(child_in, 0);
+                    libc::dup2(child_out, 1);
+                },
+                |sh| run_command(sh, body, true).unwrap_or(1),
+            )?;
+            drop(in_read);
+            drop(out_write);
+            // Đưa fd lên ≥ 10 (không đụng fd script hay dùng), không rò sang lệnh con.
+            let high = |fd: OwnedFd| -> Result<i32> {
+                let n = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
+                if n < 0 {
+                    return Err(anyhow!("coproc: {}", std::io::Error::last_os_error()));
+                }
+                Ok(n)
+            };
+            let (rfd, wfd) = (high(out_read)?, high(in_write)?);
+            let mut sh = shell.borrow_mut();
+            sh.set_array(name, [(0i64, rfd.to_string()), (1i64, wfd.to_string())].into_iter().collect())?;
+            sh.set_var(&format!("{}_PID", name), &pid.to_string())?;
+            sh.add_job(pid, vec![pid], label);
+            sh.last_bg_pid = Some(pid);
+            Ok(0)
+        }
+        Compound::Select { var, items, body } => {
+            let values = match items {
+                Some(words) => expand_words(shell, words)?,
+                None => shell.borrow().positional.clone(),
+            };
+            if values.is_empty() {
+                return Ok(0);
+            }
+            let mut show_menu = true;
+            let code = loop {
+                if show_menu {
+                    let width = values.len().to_string().len();
+                    for (i, v) in values.iter().enumerate() {
+                        eprintln!("{:>w$}) {}", i + 1, v, w = width);
+                    }
+                }
+                let ps3 = shell.borrow().get_var("PS3").unwrap_or_else(|| "#? ".into());
+                eprint!("{}", ps3);
+                let Some(reply) = read_stdin_line() else {
+                    // EOF / Ctrl-C: kết thúc menu (bash in xuống dòng ra stdout).
+                    println!();
+                    break 1;
+                };
+                shell.borrow_mut().set_var("REPLY", &reply)?;
+                if reply.trim().is_empty() {
+                    show_menu = true;
+                    continue;
+                }
+                show_menu = false;
+                let picked = reply.trim().parse::<usize>().ok().and_then(|n| values.get(n.wrapping_sub(1))).cloned().unwrap_or_default();
+                shell.borrow_mut().set_var(var, &picked)?;
+                let (bc, exit) = run_loop_body(shell, body)?;
+                if exit {
+                    break bc;
+                }
+            };
             Ok(code)
         }
         Compound::ArithFor { init, cond, step, body } => {
@@ -526,6 +630,12 @@ pub fn perform_assign(shell: &Rc<RefCell<Shell>>, a: &Assign) -> Result<()> {
             }
         }
         AssignValue::Array(items) => {
+            // Nameref: thao tác trên biến đích.
+            let target = shell.borrow().nameref_target(&a.name);
+            let a = &match target {
+                Some(t) => Assign { name: t, ..a.clone() },
+                None => a.clone(),
+            };
             if shell.borrow().is_assoc(&a.name) {
                 let mut map = if a.append { shell.borrow().assocs.get(&a.name).cloned().unwrap_or_default() } else { BTreeMap::new() };
                 for item in items {
@@ -578,7 +688,30 @@ fn split_keyed(shell: &Rc<RefCell<Shell>>, item: &Word) -> Result<(Option<String
     Ok((None, String::new()))
 }
 
+/// Trước mỗi lệnh đơn: ghi `$LINENO` / `$BASH_COMMAND` rồi chạy trap DEBUG.
+fn debug_trap(shell: &Rc<RefCell<Shell>>, sc: &SimpleCommand) {
+    let fire = {
+        let mut sh = shell.borrow_mut();
+        if sh.in_trap {
+            return;
+        }
+        if sc.line > 0 {
+            // Text parse lúc chạy (eval, `$(…)`, trap) tính dòng theo lệnh đang chạy.
+            sh.lineno = sc.line;
+            crate::lexer::set_line_base(sc.line - 1);
+        }
+        if sc.text.is_some() {
+            sh.current_command = sc.text.clone();
+        }
+        sh.traps.get("DEBUG").is_some_and(|a| !a.is_empty())
+    };
+    if fire {
+        run_trap(shell, "DEBUG");
+    }
+}
+
 fn run_simple(shell: &Rc<RefCell<Shell>>, sc: &SimpleCommand, exec_last: bool) -> Result<i32> {
+    debug_trap(shell, sc);
     let words = expand_aliases(shell, &sc.words);
     shell.borrow_mut().last_cmdsub_status = None;
     let mut argv = build_argv(shell, &words)?;
@@ -728,6 +861,12 @@ fn with_temp_vars<T>(
     result
 }
 
+/// Gọi function `name` (cho hook `precmd` / `preexec`…). `None` nếu không có.
+pub fn call_function_by_name(shell: &Rc<RefCell<Shell>>, name: &str, args: &[String]) -> Result<Option<i32>> {
+    let Some(body) = shell.borrow().functions.get(name).cloned() else { return Ok(None) };
+    call_function(shell, name, &body, args).map(Some)
+}
+
 fn call_function(shell: &Rc<RefCell<Shell>>, name: &str, body: &Rc<Command>, args: &[String]) -> Result<i32> {
     if shell.borrow().funcnames.len() >= 1000 {
         return Err(anyhow!("{}: gọi đệ quy quá sâu (> 1000 tầng)", name));
@@ -740,8 +879,27 @@ fn call_function(shell: &Rc<RefCell<Shell>>, name: &str, body: &Rc<Command>, arg
     };
     // Vòng lặp bên ngoài function không bị `break` trong function chạm tới.
     let saved_loop = std::mem::replace(&mut shell.borrow_mut().loop_depth, 0);
+    // Không có `set -T`: function không kế thừa trap DEBUG / RETURN của nơi gọi.
+    let saved_traps: Vec<(&str, Option<String>)> = if shell.borrow().opts.functrace {
+        Vec::new()
+    } else {
+        let mut sh = shell.borrow_mut();
+        ["DEBUG", "RETURN"].into_iter().map(|n| (n, sh.traps.remove(n))).collect()
+    };
     let result = run_command(shell, body, false);
+    // Trap RETURN (kế thừa nhờ `-T`, hoặc đặt ngay trong function) chạy khi function xong.
+    if shell.borrow().traps.get("RETURN").is_some_and(|a| !a.is_empty()) && !shell.borrow().in_trap {
+        let flow = std::mem::replace(&mut shell.borrow_mut().flow, Flow::Normal);
+        run_trap(shell, "RETURN");
+        shell.borrow_mut().flow = flow;
+    }
     let mut sh = shell.borrow_mut();
+    for (name, action) in saved_traps {
+        // Trap function tự đặt thì giữ; không thì trả lại trap của nơi gọi.
+        if let (Some(a), false) = (action, sh.traps.contains_key(name)) {
+            sh.traps.insert(name.to_string(), a);
+        }
+    }
     sh.loop_depth = saved_loop;
     sh.pop_locals();
     sh.funcnames.pop();
@@ -895,6 +1053,10 @@ fn spawn_pipeline(shell: &Rc<RefCell<Shell>>, commands: &[Command], background: 
     let mut failure = None;
 
     for (i, cmd) in commands.iter().enumerate() {
+        // Tiến trình con không giữ trap → chạy DEBUG ở shell cha trước khi fork.
+        if let Command::Simple(sc) = cmd {
+            debug_trap(shell, sc);
+        }
         let next = if i + 1 < n {
             match os_pipe() {
                 Ok(p) => Some(p),
@@ -949,7 +1111,7 @@ fn spawn_pipeline(shell: &Rc<RefCell<Shell>>, commands: &[Command], background: 
         sh.last_bg_pid = pids.last().copied();
         let id = sh.add_job(pgid, pids.clone(), label);
         if crate::jobctl::interactive() {
-            println!("\x1b[2m[{}] {}\x1b[0m", id, pids.last().copied().unwrap_or(0));
+            crate::cprintln!("\x1b[2m[{}] {}\x1b[0m", id, pids.last().copied().unwrap_or(0));
         }
         return failure.map_or(Ok(0), Err);
     }

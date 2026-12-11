@@ -262,6 +262,7 @@ ok "Đã cài: ${B}$PREFIX/jaksh${X}"
 # Lưu đường dẫn source repo để `jak self-update` biết nơi cần `git pull` sau này.
 mkdir -p "$HOME/.config/jaksh"
 printf '%s\n' "$SCRIPT_DIR" > "$HOME/.config/jaksh/source-path"
+printf 'source\n' > "$HOME/.config/jaksh/install-method"
 
 # ─── 7) Tạo sample config nếu chưa có ─────────────────────────────────────────
 if [ ! -f "$HOME/.jakshrc.toml" ] && [ -f "examples/jakshrc.toml" ]; then

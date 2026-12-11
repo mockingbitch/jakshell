@@ -8,7 +8,7 @@ use crate::shell::Shell;
 mod script;
 mod sys;
 
-pub use sys::trap_name;
+pub use sys::{cd, trap_name};
 
 pub const BUILTINS: &[&str] = &[
     "cd", "pwd", "exit", "export", "unset", "alias", "unalias", "set",
@@ -17,12 +17,12 @@ pub const BUILTINS: &[&str] = &[
     "eval", "wait", "disown", "readonly", "declare", "typeset", "shift",
     "read", "command", "type", "hash", "builtin", ":", "break", "continue", "return",
     "local", "let", "test", "[", "shopt", "getopts", "mapfile", "readarray", "printf",
-    "trap", "pushd", "popd", "dirs", "umask", "ulimit", "times", "fc",
+    "trap", "pushd", "popd", "dirs", "umask", "ulimit", "times", "fc", "z", "abbr",
 ];
 
 /// Từ khoá của shell (cho `type`).
 const KEYWORDS: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac", "{", "}",
+    "if", "then", "else", "elif", "fi", "for", "select", "coproc", "in", "do", "done", "while", "until", "case", "esac", "{", "}",
     "[[", "]]", "function", "!", "time",
 ];
 
@@ -50,6 +50,8 @@ pub fn run(shell: &Rc<RefCell<Shell>>, argv: &[String], redirects: &[Redirect]) 
         "times" => sys::times(),
         "trap" => sys::trap(shell, &args),
         "fc" => fc(shell, &args),
+        "z" => crate::zjump::run(shell, &args),
+        "abbr" => abbr(shell, &args),
         "pwd" => pwd(shell),
         "exit" => exit(shell, &args),
         "export" => export(shell, &args),
@@ -212,12 +214,17 @@ fn valid_name(k: &str) -> bool {
 fn unset(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     let mut only_func = false;
     let mut only_var = false;
+    let mut only_ref = false;
     let mut code = 0;
     for a in args {
         match *a {
             "-f" => only_func = true,
             "-v" => only_var = true,
-            "-n" => {}
+            "-n" => only_ref = true,
+            // `unset -n ref`: bỏ chính nameref, không đụng biến đích.
+            name if only_ref && shell.borrow().namerefs.contains_key(name) => {
+                shell.borrow_mut().namerefs.remove(name);
+            }
             name => {
                 // `unset 'a[i]'` — xoá 1 phần tử mảng.
                 if let Some((arr, rest)) = name.split_once('[') {
@@ -289,6 +296,7 @@ fn declare(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     let mut assoc = false;
     let mut global = false;
     let mut integer = false;
+    let mut nameref = false;
     let mut funcs = None;
     let mut names = Vec::new();
     for a in args {
@@ -303,9 +311,16 @@ fn declare(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
                     'f' => funcs = Some(true),
                     'F' => funcs = Some(false),
                     'i' => integer = true,
-                    'p' | 'l' | 'u' | 'n' | 't' => {}
+                    'n' => nameref = true,
+                    'p' | 'l' | 'u' | 't' => {}
                     _ => return Err(anyhow!("declare: -{}: tuỳ chọn không hợp lệ", f)),
                 }
+            }
+        } else if *a == "+n" {
+            // `declare +n ref`: bỏ thuộc tính nameref (xử lý bên dưới).
+            nameref = false;
+            for n in args.iter().filter(|n| !n.starts_with(['-', '+'])) {
+                shell.borrow_mut().namerefs.remove(n.split('=').next().unwrap_or(n));
             }
         } else if a.strip_prefix('+') == Some("x") {
             export = Some(false);
@@ -323,7 +338,10 @@ fn declare(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
         list.sort();
         for f in &list {
             if with_body {
-                println!("{} () {{ … }}", f);
+                match sh.function_sources.get(f.as_str()) {
+                    Some(src) => println!("{} () {}", f, src),
+                    None => println!("{} () {{ … }}", f),
+                }
             } else {
                 println!("declare -f {}", f);
             }
@@ -368,6 +386,20 @@ fn declare(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
         }
         if in_function && !global {
             sh.make_local(k)?;
+        }
+        if nameref {
+            match v {
+                Some(target) if target == k => {
+                    eprintln!("jaksh: declare: {}: nameref không được trỏ tới chính nó", k);
+                    code = 1;
+                }
+                Some(target) => {
+                    sh.env.remove(k);
+                    sh.namerefs.insert(k.to_string(), target.to_string());
+                }
+                None => {}
+            }
+            continue;
         }
         if integer {
             sh.integers.insert(k.to_string());
@@ -500,7 +532,7 @@ fn set(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
                     shell.borrow_mut().opts.set(name, on);
                 }
                 // Cờ bash chưa hỗ trợ nhưng vô hại → bỏ qua thay vì làm hỏng script.
-                None if matches!(c, 'h' | 'B' | 'H' | 'm' | 'b' | 'f' | 'v' | 'T' | 'E' | 'P') => {}
+                None if matches!(c, 'h' | 'B' | 'H' | 'm' | 'b' | 'v' | 'E' | 'P') => {}
                 None => return Err(anyhow!("set: -{}: tuỳ chọn không hợp lệ", c)),
             }
         }
@@ -570,6 +602,57 @@ fn alias(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// `abbr` — abbreviation kiểu fish: gõ tên + dấu cách ở vị trí lệnh thì bung
+/// thành lệnh đầy đủ ngay trên dòng đang gõ (lịch sử lưu lệnh thật).
+fn abbr(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
+    match args {
+        [] | ["-l"] | ["--list"] => {
+            for (k, v) in shell.borrow().abbrs.iter() {
+                println!("abbr {} {}", k, sq_always(v));
+            }
+            Ok(0)
+        }
+        ["-h"] | ["--help"] | ["help"] => {
+            println!("abbr                  liệt kê");
+            println!("abbr <tên> <lệnh…>    thêm / sửa   (vd: abbr gs git status)");
+            println!("abbr -e <tên>…        xoá");
+            crate::cprintln!("\x1b[2mGiữ qua các phiên: đặt trong `[abbr]` của ~/.jakshrc.toml hoặc trong ~/.jakshrc.\x1b[0m");
+            Ok(0)
+        }
+        ["-e" | "--erase", names @ ..] => {
+            let mut code = 0;
+            for n in names {
+                if shell.borrow_mut().abbrs.remove(*n).is_none() {
+                    eprintln!("abbr: {}: không có", n);
+                    code = 1;
+                }
+            }
+            Ok(code)
+        }
+        [name, rest @ ..] => {
+            // Cho phép cả `abbr gs=git status` lẫn `abbr gs git status`.
+            let (name, value) = match name.split_once('=') {
+                Some((n, first)) => (n, std::iter::once(first).chain(rest.iter().copied()).collect::<Vec<_>>().join(" ")),
+                None => (*name, rest.join(" ")),
+            };
+            if name.is_empty() || name.contains(char::is_whitespace) || name.starts_with('-') {
+                return Err(anyhow!("abbr: tên không hợp lệ: {}", name));
+            }
+            if value.trim().is_empty() {
+                return match shell.borrow().abbrs.get(name) {
+                    Some(v) => {
+                        println!("abbr {} {}", name, sq_always(v));
+                        Ok(0)
+                    }
+                    None => Err(anyhow!("abbr: {}: không có", name)),
+                };
+            }
+            shell.borrow_mut().abbrs.insert(name.to_string(), value);
+            Ok(0)
+        }
+    }
 }
 
 fn unalias(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
@@ -696,6 +779,7 @@ fn read(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     let mut nchars: Option<usize> = None;
     let mut delim = b'\n';
     let mut array: Option<String> = None;
+    let mut fd: libc::c_int = 0;
     let mut names: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -719,7 +803,7 @@ fn read(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
                         'n' | 'N' => nchars = Some(val.parse().map_err(|_| anyhow!("read: {}: số không hợp lệ", val))?),
                         'd' => delim = val.bytes().next().unwrap_or(0),
                         'a' => array = Some(val),
-                        _ => return Err(anyhow!("read: -u: chưa hỗ trợ")),
+                        _ => fd = val.parse().map_err(|_| anyhow!("read: {}: file descriptor không hợp lệ", val))?,
                     }
                     break;
                 }
@@ -737,7 +821,7 @@ fn read(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
         i += 1;
     }
 
-    let tty = unsafe { libc::isatty(0) } == 1;
+    let tty = unsafe { libc::isatty(fd) } == 1;
     if let Some(p) = &prompt {
         if tty {
             eprint!("{}", p);
@@ -747,10 +831,10 @@ fn read(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     let saved_termios = if silent && tty {
         unsafe {
             let mut t: libc::termios = std::mem::zeroed();
-            (libc::tcgetattr(0, &mut t) == 0).then(|| {
+            (libc::tcgetattr(fd, &mut t) == 0).then(|| {
                 let mut quiet = t;
                 quiet.c_lflag &= !libc::ECHO;
-                libc::tcsetattr(0, libc::TCSANOW, &quiet);
+                libc::tcsetattr(fd, libc::TCSANOW, &quiet);
                 t
             })
         }
@@ -768,7 +852,7 @@ fn read(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
             break;
         }
         // poll theo lát 100ms: kiểm tra timeout và Ctrl-C (handler đặt cờ).
-        let mut pfd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let wait_ms = match deadline {
             Some(d) => {
                 let left = d.saturating_duration_since(std::time::Instant::now());
@@ -789,7 +873,7 @@ fn read(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
             continue;
         }
         let mut b = [0u8; 1];
-        let n = unsafe { libc::read(0, b.as_mut_ptr() as *mut libc::c_void, 1) };
+        let n = unsafe { libc::read(fd, b.as_mut_ptr() as *mut libc::c_void, 1) };
         if n <= 0 {
             if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
@@ -801,7 +885,7 @@ fn read(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
         if !raw && c == b'\\' {
             // `\` + xuống dòng = nối dòng; `\x` = ký tự x giữ nguyên.
             let mut nb = [0u8; 1];
-            if unsafe { libc::read(0, nb.as_mut_ptr() as *mut libc::c_void, 1) } == 1 {
+            if unsafe { libc::read(fd, nb.as_mut_ptr() as *mut libc::c_void, 1) } == 1 {
                 if nb[0] != b'\n' {
                     bytes.push(nb[0]);
                 }
@@ -814,7 +898,7 @@ fn read(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
         bytes.push(c);
     }
     if let Some(t) = saved_termios {
-        unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &t) };
         if tty {
             eprintln!();
         }
@@ -985,6 +1069,12 @@ fn type_(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
 
 fn source(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     let path = args.first().ok_or_else(|| anyhow!("dùng: source <tệp> [đối số...]"))?;
+    // File cấu hình TOML chạy như script sẽ thực thi các giá trị alias trong đó
+    // (vd `dondep = "jak clean"`) — chặn và chỉ sang `jak reload`.
+    if path.to_ascii_lowercase().ends_with(".toml") {
+        crate::ceprintln!("\x1b[33mjaksh: source: {}\x1b[0m", crate::i18n::t("source.toml").replace("{F}", path));
+        return Ok(1);
+    }
     let content = std::fs::read_to_string(path).map_err(|e| anyhow!("source: {}: {}", path, e))?;
     // Có đối số → tạm thay tham số vị trí trong lúc chạy file (như bash).
     let saved = (args.len() > 1).then(|| {
@@ -993,6 +1083,12 @@ fn source(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     script::SOURCE_DEPTH.with(|d| d.set(d.get() + 1));
     let code = crate::config::run_script(shell, &content);
     script::SOURCE_DEPTH.with(|d| d.set(d.get() - 1));
+    // Trap RETURN cũng chạy khi file được `source` xong.
+    if shell.borrow().traps.get("RETURN").is_some_and(|a| !a.is_empty()) && !shell.borrow().in_trap {
+        let flow = std::mem::replace(&mut shell.borrow_mut().flow, crate::shell::Flow::Normal);
+        crate::executor::run_trap(shell, "RETURN");
+        shell.borrow_mut().flow = flow;
+    }
     if let Some(p) = saved {
         shell.borrow_mut().positional = p;
     }
@@ -1183,7 +1279,7 @@ fn history(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
         .filter(|(_, e)| !failed || e.code.is_some_and(|c| c != 0))
         .collect();
     let skip = limit.map_or(0, |n| picked.len().saturating_sub(n));
-    let color = sh.theme.use_color && unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
+    let color = crate::term::color_on() && unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
     for (i, e) in picked.into_iter().skip(skip) {
         let mut line = format!("{:5}  ", i + 1);
         if let Some(fmt) = &timefmt {
@@ -1393,12 +1489,14 @@ fn kill(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
 
 fn help() -> Result<i32> {
     crate::info::print_banner();
-    println!("\x1b[1m{}\x1b[0m", crate::i18n::t("help.title"));
+    crate::cprintln!("\x1b[1m{}\x1b[0m", crate::i18n::t("help.title"));
     println!();
-    println!("\x1b[36m▸ {}\x1b[0m", crate::i18n::t("help.utilities"));
-    println!("  jak clean             dọn cache & file tạm");
+    crate::cprintln!("\x1b[36m▸ {}\x1b[0m", crate::i18n::t("help.utilities"));
+    println!("  jak clean             dọn file tạm của JakShell (hỏi trước)");
     println!("  jak backup <thư_mục>  nén & đặt tên theo ngày");
-    println!("  jak update            cập nhật hệ thống (brew/apt/dnf)");
+    println!("  jak update            cập nhật gói hệ thống (brew/apt/dnf)");
+    println!("  jak self-update       cập nhật JakShell");
+    println!("  jak reload            nạp lại ~/.jakshrc.toml");
     println!("  jak find <tên>        tìm file/thư mục (file/dir/text/big/recent)");
     println!("  jak open <đường_dẫn>  mở bằng app mặc định");
     println!("  jak sysinfo           thông tin máy");
@@ -1408,17 +1506,17 @@ fn help() -> Result<i32> {
     println!("  jak git <sub>         workflow git (save/sync/wip/amend/...)");
     println!("  jak <bookmark>        chạy lệnh đã bookmark (xem `bookmark`)");
     println!();
-    println!("\x1b[36m▸ {}\x1b[0m", crate::i18n::t("help.bookmark_section"));
+    crate::cprintln!("\x1b[36m▸ {}\x1b[0m", crate::i18n::t("help.bookmark_section"));
     println!("  bookmark <name> <cmd ...>   tạo / cập nhật");
     println!("  bookmark                    liệt kê");
     println!("  bookmark del <name>         xoá");
     println!();
-    println!("\x1b[36m▸ {}\x1b[0m", crate::i18n::t("help.explain_section"));
+    crate::cprintln!("\x1b[36m▸ {}\x1b[0m", crate::i18n::t("help.explain_section"));
     println!("  explain                liệt kê các lệnh đã có chú thích");
     println!("  explain <lệnh>         xem usage / tham số / ví dụ");
     println!("  explain ls -la         live annotate giá trị thật trên output");
     println!();
-    println!("\x1b[36m▸ {}\x1b[0m", crate::i18n::t("help.jak_color_section"));
+    crate::cprintln!("\x1b[36m▸ {}\x1b[0m", crate::i18n::t("help.jak_color_section"));
     println!("  ls -la --jak           tô màu permissions, icon thư mục/exec");
     println!("  ps aux --jak           PID, %CPU, %MEM tô theo ngưỡng");
     println!("  df -h --jak            Use% xanh→vàng→đỏ; size theo đơn vị");
@@ -1426,7 +1524,7 @@ fn help() -> Result<i32> {
     println!("  git status --jak       bố cục theo section + icon");
     println!("  git branch --jak       ● cho branch hiện tại");
     println!();
-    println!("\x1b[2m{}\x1b[0m", crate::i18n::t("help.config_at"));
+    crate::cprintln!("\x1b[2m{}\x1b[0m", crate::i18n::t("help.config_at"));
     Ok(0)
 }
 

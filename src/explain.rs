@@ -9,6 +9,8 @@
 //!   • Lệnh "destructive" (rm/mv/chmod/kill…) chỉ in legend, KHÔNG tự chạy.
 //!   • `ls -l`, `ps`, `df`, `du`, `free`: ngoài legend còn có live annotation.
 
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 use anyhow::Result;
 use std::cell::RefCell;
 use std::io::Write;

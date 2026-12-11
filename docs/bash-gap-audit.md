@@ -23,7 +23,8 @@
 | Đợt 1 xong | 94/160 | 30/30 |
 | Đợt 2 xong | 152/160 (+55 case nâng cao: 207/215) | 30/30 |
 | Đợt 3–4 xong | 233/235 (2 khác biệt có chủ ý) | 31/31, REPL 7/7 |
-| **Đợt 5 xong** | **233/235** | **31/31**, REPL **7/7**, lịch sử/fuzzy **13/13** |
+| Đợt 5 xong | 233/235 | 31/31, REPL 7/7, lịch sử/fuzzy 13/13 |
+| **Đợt 6 xong (v1.2.0)** | **253/255** (+20 case `wave4`) | **31/31**, REPL **7/7**, lịch sử/fuzzy **13/13**, tính năng tương tác **19/19** |
 
 **Đợt 1 đã làm:**
 - **Job control đầy đủ:** process group riêng; Ctrl-C/Ctrl-Z/Ctrl-\ không bao giờ giết hay treo shell; `fg`/`bg`/`jobs -l`/`wait`/`disown`/`kill %N`; khôi phục chế độ terminal; cảnh báo khi thoát còn job dừng.
@@ -67,7 +68,17 @@
 - **`jaksh --check` / `-n`:** lỗi cú pháp kèm số dòng (nháy chưa đóng → đúng dòng mở nháy), cảnh báo `select`, `coproc`, extglob, nameref, trap DEBUG/RETURN; định dạng `file:dòng:`; exit 0/1/2.
 - **Script lỗi cú pháp:** chạy các khối hợp lệ trước lỗi rồi dừng với exit 2, báo đúng dòng — như bash (trước đây chạy tiếp từng dòng, có thể nguy hiểm). `.jakshrc` vẫn bỏ qua khối lỗi và chạy tiếp. `$LINENO` = dòng đầu khối khi chạy theo khối.
 
-**Còn lại (ý tưởng tiếp theo):** tô màu cú pháp khi gõ, Ctrl-R fuzzy + ưu tiên theo thư mục, lịch sử chia sẻ giữa các phiên kèm timestamp / cwd / exit code, cảnh báo lệnh nguy hiểm, `jaksh --check script.sh`. Ngoài ra: `$LINENO` chính xác, lỗi cú pháp kèm số dòng, `declare -f` in thân function, trap `DEBUG` / `RETURN` (hiện chỉ nhận, chưa chạy).
+**Đợt 6 (v1.2.0) đã làm:**
+- **`select`:** menu đánh số ra stderr, `PS3`, `REPLY`, dòng trống in lại menu, EOF kết thúc với exit 1, `break`.
+- **extglob** `?(…)` `*(…)` `+(…)` `@(…)` `!(…)`: trong glob tên file (tự duyệt thư mục), `case`, `[[ == ]]`, `${x#…}` / `${x%…}` / `${x//…}`; lồng nhau, phần trong nháy khớp nguyên văn. Giới hạn: `$biến` bên trong ngoặc extglob không được expand.
+- **nameref:** `declare -n` / `local -n` / `declare +n` / `unset -n`, `${!ref}` trả tên đích; đọc, gán, `+=`, mảng chỉ số và mảng kết hợp, số học đều đi qua biến đích. Giới hạn: đích dạng `arr[i]` và `for ref in …` (đổi đích từng vòng) chưa hỗ trợ.
+- **`coproc [TÊN] lệnh`:** `${TÊN[0]}` / `${TÊN[1]}` / `TÊN_PID` (mặc định `COPROC`), fd ≥ 10 không rò sang lệnh con; `read -u N`.
+- **trap `DEBUG` / `RETURN`:** DEBUG chạy trước mỗi lệnh đơn với `$BASH_COMMAND`; RETURN chạy khi function / file `source` xong; không kế thừa vào function trừ khi `set -T` (`functrace`). Giới hạn: DEBUG chưa chạy trước `for` / `case` / `[[ ]]` / `(( ))` (bash có).
+- **`$LINENO` chính xác** theo dòng trong file (kể cả trong function, `eval`, `$(…)`, here-doc); **`declare -f`** in lại thân function (text gốc, `eval` lại được).
+- **`jobs` trong pipeline / subshell** không còn báo nhầm job đã xong; script không in `[N]+ xong` (chỉ REPL).
+- **Còn thiếu:** `export -f` (là cảnh báo duy nhất còn lại của `jaksh --check`).
+
+**Ý tưởng cũ (đã xong hết ở Đợt 5–6):** tô màu cú pháp khi gõ, Ctrl-R fuzzy + ưu tiên theo thư mục, lịch sử chia sẻ giữa các phiên kèm timestamp / cwd / exit code, cảnh báo lệnh nguy hiểm, `jaksh --check script.sh`. Ngoài ra: `$LINENO` chính xác, lỗi cú pháp kèm số dòng, `declare -f` in thân function, trap `DEBUG` / `RETURN` (hiện chỉ nhận, chưa chạy).
 
 **Còn lại trước đó:** Đợt 3 trở đi, theo bảng dưới. Các mục đã xong ở trên vẫn để nguyên trong bảng để đối chiếu.
 

@@ -1,8 +1,11 @@
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 use anyhow::Result;
 use std::cell::RefCell;
 use std::process::Command;
 use std::rc::Rc;
 
+use crate::i18n::t;
 use crate::shell::Shell;
 
 // ─── helpers cho lệnh ngoài ──────────────────────────────────────────────────
@@ -58,6 +61,7 @@ pub fn run(shell: &Rc<RefCell<Shell>>, args: &[String]) -> Result<i32> {
     match sub {
         "help" | "?" => help(),
         "clean" => clean(shell, &rest),
+        "reload" => Ok(crate::config::reload(shell)),
         "backup" => backup(shell, &rest),
         "update" => update(),
         "find" => {
@@ -72,8 +76,21 @@ pub fn run(shell: &Rc<RefCell<Shell>>, args: &[String]) -> Result<i32> {
         "weather" => weather(&rest),
         "ip" => ip(),
         "news" => crate::news::run(shell, &rest),
+        "ask" | "hoi" | "hỏi" => crate::ai::ask(shell, &rest),
+        "fix" | "sua" | "sửa" => crate::ai::fix(shell, &rest),
+        "go" => crate::zjump::run(shell, &rest),
+        "stats" | "thongke" => crate::stats::run(shell, &rest),
+        "trust" => crate::autoenv::trust(shell, &rest),
+        "untrust" => crate::autoenv::untrust(shell, &rest),
+        "env" => crate::autoenv::status(shell),
+        "completions" => completions_info(),
         "git" => git_shortcut(shell, &rest),
-        "self-update" | "upgrade" | "selfupdate" => self_update(shell),
+        "self-update" | "upgrade" | "selfupdate" => {
+            if rest.iter().any(|a| matches!(*a, "--skip" | "skip")) {
+                return Ok(crate::update::skip_latest());
+            }
+            self_update(shell)
+        }
         "version" | "--version" | "-v" | "changelog" | "whatsnew" => version_info(&rest),
         "lang" | "language" | "locale" => lang_cmd(&rest),
         _ => {
@@ -105,8 +122,15 @@ fn help() -> Result<i32> {
         ("ip",                          t("jak.desc.ip")),
         ("weather [city]",              t("jak.desc.weather")),
         ("news [chủ đề|số|refresh]",    t("jak.desc.news")),
+        ("ask <mô tả>",                 t("jak.desc.ask")),
+        ("fix",                         t("jak.desc.fix")),
+        ("go <từ khoá>",                t("jak.desc.go")),
+        ("stats [ngày] [--here]",       t("jak.desc.stats")),
+        ("trust | untrust | env",       t("jak.desc.trust")),
+        ("completions",                 t("jak.desc.completions")),
         ("git <save|sync|undo|wip|...>", t("jak.desc.git")),
-        ("self-update",                 t("jak.desc.self_update")),
+        ("self-update [--skip]",        t("jak.desc.self_update")),
+        ("reload",                      t("jak.desc.reload")),
         ("version [all]",               t("jak.desc.version")),
         ("lang <code>",                 t("jak.desc.lang")),
     ];
@@ -149,64 +173,134 @@ fn help() -> Result<i32> {
     Ok(0)
 }
 
+/// Tiền tố file tạm JakShell tạo trong thư mục tạm của hệ thống
+/// (here-doc, `fc`, self-update, test…): `jaksh-<loại>-<pid>…`.
+const TEMP_PREFIX: &str = "jaksh-";
+
+/// PID nằm trong tên file tạm (`jaksh-heredoc-1234-0` → 1234): đoạn số đầu tiên.
+fn temp_owner_pid(name: &str) -> Option<i32> {
+    name.strip_prefix(TEMP_PREFIX)?
+        .split(['-', '.'])
+        .find(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))?
+        .parse()
+        .ok()
+}
+
+/// Tiến trình còn sống (kể cả của user khác: EPERM vẫn là còn).
+fn pid_alive(pid: i32) -> bool {
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// Những gì `jak clean` được phép xoá: CHỈ đồ JakShell tự tạo.
+///
+/// - `$TMPDIR/jaksh-*` của chính user, mà tiến trình tạo ra đã kết thúc;
+/// - `~/.cache/jaksh-tmp/` (thư mục tạm cũ);
+/// - file ghi dở `~/.config/jaksh/*.tmp.<pid>` bị bỏ lại.
+///
+/// Không bao giờ đụng tới cache / file tạm của ứng dụng khác.
+fn clean_targets() -> Vec<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = users_uid();
+    let mine = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.uid() == uid);
+    let mut out = Vec::new();
+    let mut tmp_dirs = vec![std::env::temp_dir()];
+    if std::path::Path::new("/tmp") != tmp_dirs[0] {
+        tmp_dirs.push(std::path::PathBuf::from("/tmp"));
+    }
+    for dir in tmp_dirs {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(TEMP_PREFIX) || !mine(&e.path()) {
+                continue;
+            }
+            // Còn tiến trình đang dùng (here-doc của shell đang chạy…) → để yên.
+            if temp_owner_pid(&name).is_some_and(pid_alive) {
+                continue;
+            }
+            out.push(e.path());
+        }
+    }
+    if let Some(h) = dirs::home_dir() {
+        let legacy = h.join(".cache").join("jaksh-tmp");
+        if let Ok(rd) = std::fs::read_dir(&legacy) {
+            out.extend(rd.flatten().map(|e| e.path()).filter(|p| mine(p)));
+        }
+        if let Ok(rd) = std::fs::read_dir(h.join(".config").join("jaksh")) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let stale = name.rsplit_once(".tmp.").and_then(|(_, pid)| pid.parse::<i32>().ok()).is_some_and(|pid| !pid_alive(pid));
+                if stale && mine(&e.path()) {
+                    out.push(e.path());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{} B", bytes) } else { format!("{:.1} {}", v, UNITS[i]) }
+}
+
+/// `jak clean [--dry|-n] [--yes|-y]` — liệt kê file tạm của JakShell rồi hỏi
+/// trước khi xoá. Không có terminal để hỏi thì chỉ xoá khi có `--yes`.
 fn clean(_shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
-    let dry = args.contains(&"--dry") || args.contains(&"-n");
-    let mut total: u64 = 0;
-    let mut count: u64 = 0;
-    let targets: Vec<std::path::PathBuf> = {
-        let mut v = Vec::new();
-        if let Some(h) = dirs::home_dir() {
-            v.push(h.join(".cache").join("jaksh-tmp"));
-            v.push(h.join("Library/Caches")); // mac
-            v.push(h.join(".cache"));         // linux
-        }
-        v.push(std::path::PathBuf::from("/tmp"));
-        v
-    };
-    println!("{}{}", if dry { "[dry-run] " } else { "" }, "đang quét cache…");
-    for t in &targets {
-        if !t.exists() {
-            continue;
-        }
-        let walk = match std::fs::read_dir(t) {
-            Ok(it) => it,
-            Err(_) => continue,
-        };
-        for entry in walk.flatten() {
-            let p = entry.path();
-            // Only delete entries we own and that look temporary
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if meta.uid() != users_uid() {
-                    continue;
-                }
-            }
-            let size = dir_size(&p).unwrap_or(0);
-            total += size;
-            count += 1;
-            if !dry {
-                if meta.is_dir() {
-                    let _ = std::fs::remove_dir_all(&p);
-                } else {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
+    let dry = args.iter().any(|a| matches!(*a, "--dry" | "-n" | "--dry-run"));
+    let yes = args.iter().any(|a| matches!(*a, "--yes" | "-y"));
+    let targets = clean_targets();
+    let other = if cfg!(target_os = "macos") { "du -sh ~/Library/Caches/*" } else { "du -sh ~/.cache/*" };
+    let scope = || println!("\x1b[2m{}\x1b[0m", t("clean.scope").replace("{CMD}", other));
+    if targets.is_empty() {
+        println!("{}", t("clean.none"));
+        scope();
+        return Ok(0);
     }
-    println!(
-        "{} {} mục, ~{} MB.",
-        if dry { "Sẽ xoá" } else { "Đã xử lý" },
-        count,
-        total / (1024 * 1024)
-    );
+    let total: u64 = targets.iter().map(|p| dir_size(p).unwrap_or(0)).sum();
+    let size = human_size(total);
+    println!("{}", t("clean.found").replace("{N}", &targets.len().to_string()).replace("{SIZE}", &size));
+    const SHOW: usize = 15;
+    for p in targets.iter().take(SHOW) {
+        println!("  \x1b[2m•\x1b[0m {}", crate::prompt::shorten_cwd(&p.display().to_string()));
+    }
+    if targets.len() > SHOW {
+        println!("  \x1b[2m{}\x1b[0m", t("clean.more").replace("{N}", &(targets.len() - SHOW).to_string()));
+    }
     if dry {
-        println!("\x1b[2m(thực thi bằng `jak clean` không có cờ --dry)\x1b[0m");
+        println!("\x1b[2m{}\x1b[0m", t("clean.dry"));
+        return Ok(0);
     }
+    if !yes {
+        if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+            eprintln!("\x1b[33m{}\x1b[0m", t("clean.need_tty"));
+            return Ok(1);
+        }
+        print!("{}", t("clean.confirm"));
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes" | "c" | "co" | "có") {
+            println!("{}", t("clean.cancelled"));
+            return Ok(0);
+        }
+    }
+    let mut removed = 0usize;
+    for p in &targets {
+        let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+        let ok = if is_dir { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+        if ok.is_ok() {
+            removed += 1;
+        }
+    }
+    println!("\x1b[32m✓\x1b[0m {}", t("clean.done").replace("{N}", &removed.to_string()).replace("{SIZE}", &size));
     Ok(0)
 }
 
@@ -817,12 +911,133 @@ pub fn source_dir() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Entry công khai để chạy self-update (dùng bởi prompt "Cập nhật ngay?").
-pub fn run_self_update(shell: &Rc<RefCell<Shell>>) -> Result<i32> {
-    self_update(shell)
+/// Repo phát hành bản dựng sẵn (GitHub Releases). `JAKSH_RELEASE_URL` trỏ sang
+/// mirror nội bộ có cùng cấu trúc `/releases/latest` + `/releases/download/<tag>/`.
+fn release_repo() -> String {
+    std::env::var("JAKSH_RELEASE_URL")
+        .ok()
+        // http thường chỉ cho localhost (thử nghiệm); còn lại bắt buộc https.
+        .filter(|u| u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost"))
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://github.com/mockingbitch/jakshell".to_string())
+}
+
+/// Cài bằng bản dựng sẵn (bootstrap.sh ghi `~/.config/jaksh/install-method` = `binary`)
+/// và không có source repo → tự cập nhật bằng cách tải binary.
+pub fn is_binary_install() -> bool {
+    let marker = source_path_file().with_file_name("install-method");
+    std::fs::read_to_string(marker).is_ok_and(|s| s.trim() == "binary") && source_dir().is_none()
+}
+
+/// Tag bản phát hành mới nhất: đọc URL mà `…/releases/latest` chuyển hướng tới
+/// (không cần GitHub API / token). None nếu không có mạng / curl.
+pub fn latest_release_tag() -> Option<String> {
+    let out = Command::new("curl")
+        .args(["-fsSI", "--max-time", "8", "-o", "/dev/null", "-w", "%{redirect_url}"])
+        .arg(format!("{}/releases/latest", release_repo()))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let tag = url.rsplit_once("/tag/")?.1.trim_matches('/');
+    (!tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))).then(|| tag.to_string())
+}
+
+/// Dòng đầu file `.sha256` (dạng `<hex>  tên-file`) → hex viết thường.
+fn parse_sha256_file(text: &str) -> Option<String> {
+    let hex = text.split_whitespace().next()?.to_ascii_lowercase();
+    (hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())).then_some(hex)
+}
+
+/// Cập nhật bản cài bằng binary: tải tarball của đúng target, kiểm SHA-256,
+/// thay file thực thi đang chạy (ghi file mới cạnh bên rồi `rename` — nguyên tử).
+fn self_update_binary() -> Result<i32> {
+    let target = env!("JAKSH_TARGET");
+    let current = crate::update::current_version();
+    println!("\x1b[1m▸ Cập nhật JakShell\x1b[0m \x1b[2m(bản dựng sẵn, {})\x1b[0m", target);
+    for tool in ["curl", "tar"] {
+        if !has_cmd(tool) {
+            warn_missing(tool, "Cần curl và tar để tải bản dựng sẵn.");
+            return Ok(127);
+        }
+    }
+    let Some(tag) = latest_release_tag() else {
+        eprintln!("\x1b[33m⚠ không lấy được bản phát hành mới nhất (mạng?). Thử lại sau.\x1b[0m");
+        return Ok(1);
+    };
+    if !crate::update::is_newer(&tag, current) {
+        println!("\x1b[32m✓\x1b[0m Đang dùng bản mới nhất \x1b[2m({})\x1b[0m.", current);
+        return Ok(0);
+    }
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().ok_or_else(|| anyhow::anyhow!("không xác định được thư mục cài"))?;
+    let tmp = std::env::temp_dir().join(format!("jaksh-update-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let cleanup = |code: i32| {
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(code)
+    };
+    let asset = format!("jaksh-{}.tar.gz", target);
+    let base = format!("{}/releases/download/{}", release_repo(), tag);
+    let tarball = tmp.join(&asset);
+    println!("\x1b[2m$ curl -fL {}/{}\x1b[0m", base, asset);
+    for (name, dest) in [(asset.clone(), tarball.clone()), (format!("{}.sha256", asset), tmp.join("sha256"))] {
+        let ok = Command::new("curl")
+            .args(["-fsSL", "--max-time", "120", "-o"])
+            .arg(&dest)
+            .arg(format!("{}/{}", base, name))
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("\x1b[31m✗ tải {} thất bại\x1b[0m \x1b[2m(bản {} có thể chưa có binary cho {}).\x1b[0m", name, tag, target);
+            return cleanup(1);
+        }
+    }
+    // Không khớp checksum → dừng, không đụng binary đang dùng.
+    let expected = std::fs::read_to_string(tmp.join("sha256")).ok().and_then(|t| parse_sha256_file(&t));
+    let actual = crate::autoenv::sha256_hex(&std::fs::read(&tarball)?);
+    if expected.as_deref() != Some(actual.as_str()) {
+        eprintln!("\x1b[31m✗ SHA-256 không khớp — huỷ cập nhật.\x1b[0m");
+        return cleanup(1);
+    }
+    println!("\x1b[32m✓\x1b[0m SHA-256 khớp");
+    if !Command::new("tar").arg("-xzf").arg(&tarball).arg("-C").arg(&tmp).status().is_ok_and(|s| s.success()) {
+        eprintln!("\x1b[31m✗ giải nén thất bại.\x1b[0m");
+        return cleanup(1);
+    }
+    let new_bin = [tmp.join("jaksh"), tmp.join(format!("jaksh-{}", target)).join("jaksh")].into_iter().find(|p| p.is_file());
+    let Some(new_bin) = new_bin else {
+        eprintln!("\x1b[31m✗ không thấy `jaksh` trong gói tải về.\x1b[0m");
+        return cleanup(1);
+    };
+    let staged = dir.join(".jaksh.new");
+    let installed = std::fs::copy(&new_bin, &staged).and_then(|_| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&staged, &exe)
+    });
+    if let Err(e) = installed {
+        let _ = std::fs::remove_file(&staged);
+        eprintln!("\x1b[31m✗ không ghi được {}: {}\x1b[0m", exe.display(), e);
+        return cleanup(1);
+    }
+    // macOS (Apple Silicon): binary phải có chữ ký ad-hoc hợp lệ mới chạy được.
+    if cfg!(target_os = "macos") && has_cmd("codesign") {
+        let _ = Command::new("codesign").args(["--force", "--sign", "-"]).arg(&exe).stderr(std::process::Stdio::null()).status();
+    }
+    println!("\x1b[32m✓\x1b[0m Đã cập nhật: \x1b[2m{}\x1b[0m → \x1b[1m\x1b[32m{}\x1b[0m", current, tag);
+    if let Some(changelog) = [tmp.join("CHANGELOG.md"), tmp.join(format!("jaksh-{}", target)).join("CHANGELOG.md")].iter().find_map(|p| std::fs::read_to_string(p).ok()) {
+        print_latest_changelog(&changelog);
+    }
+    println!("\n\x1b[2mMở terminal mới để dùng bản mới.\x1b[0m");
+    cleanup(0)
 }
 
 fn self_update(_shell: &Rc<RefCell<Shell>>) -> Result<i32> {
+    if is_binary_install() {
+        return self_update_binary();
+    }
     let path_file = source_path_file();
     let source = match std::fs::read_to_string(&path_file) {
         Ok(s) => s.trim().to_string(),
@@ -1328,4 +1543,73 @@ fn ip() -> Result<i32> {
         warn_missing("curl", "Hoặc cài `wget` để lấy IP public.");
     }
     Ok(0)
+}
+
+/// `jak completions` — liệt kê completion do người dùng khai báo + cách viết.
+fn completions_info() -> Result<i32> {
+    println!("\x1b[1mTab completion khai báo bằng TOML\x1b[0m \x1b[2m(~/.config/jaksh/completions/<lệnh>.toml)\x1b[0m\n");
+    let specs = crate::compspec::user_specs();
+    if specs.is_empty() {
+        println!("  \x1b[2m(chưa có file nào)\x1b[0m");
+    }
+    let mut code = 0;
+    for (name, parsed) in &specs {
+        match parsed {
+            Ok(subs) => println!("  \x1b[32m✓\x1b[0m {:<16} \x1b[2m{} subcommand\x1b[0m", name, subs),
+            Err(e) => {
+                println!("  \x1b[31m✗\x1b[0m {:<16} \x1b[31m{}\x1b[0m", name, e);
+                code = 1;
+            }
+        }
+    }
+    println!("\nVí dụ \x1b[36m~/.config/jaksh/completions/deploy.toml\x1b[0m:\n");
+    println!("  flags = [\"--env\", \"--dry-run\"]");
+    println!("  args = [\"staging\", {{ value = \"production\", desc = \"máy thật\" }}]");
+    println!("  dynamic = \"ls ~/apps\"            # mỗi dòng stdout là 1 gợi ý");
+    println!();
+    println!("  [sub.start]                       # subcommand, lồng được nhiều cấp");
+    println!("  desc = \"Khởi động dịch vụ\"");
+    println!("  flags = [\"--force\"]");
+    println!("\n\x1b[2mDựng sẵn: git, docker/podman, ssh, make, npm/pnpm/yarn/bun, cargo, kill, systemctl.\x1b[0m");
+    Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_owner_pid_reads_first_number() {
+        assert_eq!(temp_owner_pid("jaksh-heredoc-1234-0"), Some(1234));
+        assert_eq!(temp_owner_pid("jaksh-edit-77.sh"), Some(77));
+        assert_eq!(temp_owner_pid("jaksh-update-9"), Some(9));
+        assert_eq!(temp_owner_pid("jaksh-comp-55-git"), Some(55));
+        assert_eq!(temp_owner_pid("jaksh-notes"), None);
+        assert_eq!(temp_owner_pid("vscode-1234.sock"), None);
+    }
+
+    #[test]
+    fn live_pid_is_detected() {
+        assert!(pid_alive(std::process::id() as i32));
+        assert!(!pid_alive(0));
+    }
+
+    #[test]
+    fn clean_only_lists_jaksh_entries() {
+        // Mọi mục tìm thấy trong thư mục tạm đều phải là `jaksh-*`.
+        let tmp = std::env::temp_dir();
+        for p in clean_targets() {
+            if p.parent() == Some(tmp.as_path()) || p.parent() == Some(std::path::Path::new("/tmp")) {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(name.starts_with(TEMP_PREFIX), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn human_size_units() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(2048), "2.0 KB");
+        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MB");
+    }
 }

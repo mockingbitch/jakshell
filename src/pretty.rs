@@ -6,6 +6,8 @@
 //!   • Giữ nguyên cấu trúc cột, chỉ thêm 1 header gợi nhớ + tô màu giá trị.
 //!   • Pipe/redirect không nên dùng với `--jak` (output đã chứa ANSI).
 
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 use anyhow::Result;
 use std::cell::RefCell;
 use std::io::Write;
@@ -80,7 +82,7 @@ pub fn run(
 ) -> Result<i32> {
     let cmd = argv[0].as_str();
     let args: Vec<&str> = argv.iter().skip(1).map(|s| s.as_str()).collect();
-    let use_color = shell.borrow().theme.use_color;
+    let use_color = crate::term::color_on();
 
     let mut builder = Command::new(cmd);
     // Với git: ép màu ngay cả khi pipe (vì ta capture stdout)

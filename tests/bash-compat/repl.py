@@ -22,7 +22,7 @@ def rd(t):
         if r:
             try: out+=os.read(fd,65536)
             except OSError: break
-    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\r","",out.decode(errors="replace"))
+    return re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\r","",out.decode(errors="replace"))
 def send(s,t=0.7): os.write(fd,s.encode() if isinstance(s,str) else s); return rd(t)
 res=[]
 rd(2.5)

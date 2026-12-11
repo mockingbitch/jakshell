@@ -13,6 +13,8 @@
 //! docker_app = "docker exec -it payin_app sh"
 //! ```
 
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 use anyhow::{anyhow, Result};
 use std::cell::RefCell;
 use std::collections::BTreeMap;

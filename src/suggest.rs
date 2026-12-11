@@ -1,3 +1,5 @@
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 use crate::shell::Shell;
 use strsim::jaro_winkler;
 

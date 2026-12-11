@@ -31,22 +31,74 @@ pub struct ShellHelper {
     shell: Rc<RefCell<Shell>>,
     /// Cache tra `$PATH` cho tô màu cú pháp (gõ phím nào cũng tô lại cả dòng).
     commands: RefCell<crate::highlight::CommandCache>,
+    /// Prompt phải đã render cho lần đọc dòng hiện tại + độ rộng prompt trái.
+    rprompt: RefCell<(String, usize)>,
+    /// Chuỗi OSC đánh dấu hết prompt (rỗng nếu tắt tích hợp terminal).
+    prompt_end: std::cell::Cell<&'static str>,
 }
 
 impl ShellHelper {
     pub fn new(shell: Rc<RefCell<Shell>>) -> Self {
-        Self { shell, commands: RefCell::new(Default::default()) }
+        Self {
+            shell,
+            commands: RefCell::new(Default::default()),
+            rprompt: RefCell::new((String::new(), 0)),
+            prompt_end: std::cell::Cell::new(""),
+        }
+    }
+
+    /// Gọi trước mỗi lần đọc dòng: prompt phải + đánh dấu hết prompt.
+    pub fn set_prompt_extras(&self, rprompt: String, left_prompt: &str, prompt_end: &'static str) {
+        let last_line = left_prompt.rsplit('\n').next().unwrap_or("");
+        *self.rprompt.borrow_mut() = (rprompt, crate::term::visible_width(last_line));
+        self.prompt_end.set(prompt_end);
+    }
+
+    /// Tô màu 1 dòng (không kèm prompt phải) — cho prompt thu gọn.
+    pub fn highlight_plain(&self, line: &str) -> String {
+        crate::highlight::highlight(line, &self.shell.borrow(), &self.commands)
+    }
+
+    /// Phần vẽ prompt phải nối sau dòng đang gõ (độ rộng 0 với rustyline).
+    fn rprompt_overlay(&self, line: &str) -> String {
+        let rp = self.rprompt.borrow();
+        if rp.0.is_empty() || line.contains('\n') {
+            return String::new();
+        }
+        let overlay = crate::term::rprompt_overlay(&rp.0, rp.1 + crate::term::visible_width(line), crate::term::columns());
+        crate::term::paint_live(&overlay).into_owned()
     }
 
     fn highlighting(&self) -> bool {
         let sh = self.shell.borrow();
-        sh.ui.syntax_highlight && sh.theme.use_color
+        sh.ui.syntax_highlight && crate::term::color_on()
     }
 }
 
 impl Completer for ShellHelper {
     type Candidate = Pair;
-    fn complete(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
+    fn complete(&self, line: &str, pos: usize, ctx: &Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let mut r = self.complete_colored(line, pos, ctx);
+        // Màu tắt (NO_COLOR, use_color = false, TERM=dumb): bỏ màu khỏi danh sách Tab.
+        if let Ok((_, pairs)) = &mut r {
+            if !crate::term::color_on() {
+                for p in pairs.iter_mut() {
+                    p.display = crate::term::strip_ansi(&p.display, false).into_owned();
+                }
+            }
+        }
+        r
+    }
+}
+
+impl ShellHelper {
+    fn complete_colored(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
+        // Phím cách vừa yêu cầu bung abbreviation (xem abbr::SpaceExpander).
+        if let Some((start, replacement)) = crate::abbr::take_pending() {
+            if start <= pos {
+                return Ok((start, vec![Pair { display: replacement.clone(), replacement }]));
+            }
+        }
         let (start, frag) = current_word(line, pos);
         let first_word = is_first_word(line, start);
         let cwd = self.shell.borrow().cwd.clone();
@@ -111,7 +163,17 @@ impl Completer for ShellHelper {
                 }
             }
             // jak subcommands
-            for sub in ["clean", "backup", "update", "self-update", "version", "lang", "find", "open", "sysinfo", "theme", "weather", "ip", "help", "git"] {
+            // Abbreviation
+            for (k, v) in self.shell.borrow().abbrs.iter() {
+                if k.starts_with(frag) {
+                    let preview: String = v.chars().take(40).collect();
+                    results.push(Pair {
+                        display: format!("{}{:<14}  \x1b[2m⇒ {}\x1b[0m", ICON_ALIAS, k, preview),
+                        replacement: k.clone(),
+                    });
+                }
+            }
+            for sub in ["clean", "backup", "update", "self-update", "reload", "version", "lang", "find", "open", "sysinfo", "theme", "weather", "ip", "help", "git", "news", "ask", "fix", "go", "stats", "trust", "untrust", "env", "completions"] {
                 let full = format!("jak {}", sub);
                 if full.starts_with(frag) {
                     results.push(Pair {
@@ -158,6 +220,38 @@ impl Completer for ShellHelper {
                     display: format!("{}{:<14}  \x1b[2mPATH\x1b[0m", ICON_PATH, p),
                     replacement: p,
                 });
+            }
+        }
+
+        // `sudo <Tab>`, `man <Tab>`… → tên lệnh trong PATH (+ builtin cho `type`).
+        if !first_word {
+            let words = segment_words(line, start);
+            if words.len() == 1 && COMMAND_TAKERS.contains(&words[0].as_str()) && !frag.is_empty() && !frag.contains('/') {
+                let pairs: Vec<Pair> = path_binaries(frag, 50)
+                    .into_iter()
+                    .map(|p| Pair { display: format!("{}{}", ICON_PATH, p), replacement: p })
+                    .collect();
+                if !pairs.is_empty() {
+                    let mut seen = std::collections::HashSet::new();
+                    return Ok((start, pairs.into_iter().filter(|p| seen.insert(p.replacement.clone())).collect()));
+                }
+            }
+            // `z <Tab>` / `jak go <Tab>` → thư mục hay dùng khớp từ khoá.
+            let is_z = words.first().is_some_and(|w| w == "z") || (words.len() >= 2 && words[0] == "jak" && words[1] == "go");
+            if is_z && !frag.starts_with(['/', '.', '~', '-']) {
+                let sh = self.shell.borrow();
+                let kw: Vec<&str> = if frag.is_empty() { Vec::new() } else { vec![frag] };
+                let pairs: Vec<Pair> = crate::zjump::candidates(&sh.history, &kw, &cwd.display().to_string())
+                    .into_iter()
+                    .take(20)
+                    .map(|(dir, score)| Pair {
+                        display: format!("{}{:<48}  \x1b[2m{:.0}\x1b[0m", ICON_DIR, crate::prompt::shorten_cwd(&dir), score),
+                        replacement: dir.replace(' ', "\\ "),
+                    })
+                    .collect();
+                if !pairs.is_empty() {
+                    return Ok((start, pairs));
+                }
             }
         }
 
@@ -242,23 +336,36 @@ impl Hinter for ShellHelper {
 }
 
 impl Highlighter for ShellHelper {
-    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(&'s self, prompt: &'p str, _default: bool) -> Cow<'b, str> {
-        Cow::Borrowed(prompt)
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(&'s self, prompt: &'p str, default: bool) -> Cow<'b, str> {
+        // OSC 133;B (hết prompt): chèn lúc vẽ để rustyline không tính vào độ rộng.
+        let end = self.prompt_end.get();
+        if end.is_empty() || !default {
+            return Cow::Borrowed(prompt);
+        }
+        Cow::Owned(format!("{}{}", prompt, end))
     }
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        if !crate::term::color_on() {
+            return Cow::Borrowed(hint);
+        }
         Cow::Owned(format!("\x1b[2m{}\x1b[0m", hint))
     }
 
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
+        let overlay = self.rprompt_overlay(line);
         if !self.highlighting() || line.is_empty() {
-            return Cow::Borrowed(line);
+            if overlay.is_empty() {
+                return Cow::Borrowed(line);
+            }
+            return Cow::Owned(format!("{}{}", line, overlay));
         }
-        Cow::Owned(crate::highlight::highlight(line, &self.shell.borrow(), &self.commands))
+        Cow::Owned(crate::highlight::highlight(line, &self.shell.borrow(), &self.commands) + &overlay)
     }
 
-    /// Tô lại cả dòng sau mỗi phím (màu của lệnh đổi khi gõ thêm ký tự).
+    /// Tô lại cả dòng sau mỗi phím (màu của lệnh đổi khi gõ thêm ký tự; prompt
+    /// phải cũng cần vẽ lại vì rustyline xoá cả dòng mỗi lần).
     fn highlight_char(&self, _line: &str, _pos: usize, _forced: bool) -> bool {
-        self.highlighting()
+        self.highlighting() || !self.rprompt.borrow().0.is_empty()
     }
 }
 
@@ -432,11 +539,20 @@ fn dynamic_completions(line: &str, start: usize, frag: &str, cwd: &std::path::Pa
     let words = segment_words(line, start);
     let Some(cmd) = words.first() else { return Vec::new() };
     match cmd.as_str() {
-        "docker" | "podman" => docker_completions(cmd, &words, frag),
-        "git" => git_completions(&words, frag, cwd),
-        _ => Vec::new(),
+        "docker" | "podman" => {
+            let user = crate::compspec::complete(&words, frag, cwd);
+            if user.is_empty() { docker_completions(cmd, &words, frag) } else { user }
+        }
+        "git" => {
+            let user = crate::compspec::complete(&words, frag, cwd);
+            if user.is_empty() { git_completions(&words, frag, cwd) } else { user }
+        }
+        _ => crate::compspec::complete(&words, frag, cwd),
     }
 }
+
+/// Lệnh mà đối số đầu tiên lại là 1 tên lệnh (`sudo apt`, `man ls`, `which git`).
+const COMMAND_TAKERS: &[&str] = &["sudo", "man", "which", "type", "command", "exec", "time", "watch", "nohup", "explain"];
 
 /// `docker <sub> ...` — gợi ý tên container (hoặc image) tuỳ subcommand.
 fn docker_completions(bin: &str, words: &[String], frag: &str) -> Vec<Pair> {

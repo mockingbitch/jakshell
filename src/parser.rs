@@ -57,6 +57,10 @@ pub struct SimpleCommand {
     pub redirects: Vec<Redirect>,
     /// `declare/local/… a=(x y)`: (vị trí trong `words`, phép gán mảng).
     pub array_args: Vec<(usize, Assign)>,
+    /// Dòng của lệnh trong source (0 = không rõ) — cho `$LINENO`.
+    pub line: u32,
+    /// Text gốc của lệnh — cho `$BASH_COMMAND` (trap DEBUG).
+    pub text: Option<Rc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +68,8 @@ pub enum Command {
     Simple(SimpleCommand),
     Compound(Box<Compound>, Vec<Redirect>),
     /// Định nghĩa function — thân là lệnh ghép (thường là `{ … }`).
-    FuncDef(String, Rc<Command>),
+    /// Phần tử cuối: text gốc của thân (cho `declare -f`).
+    FuncDef(String, Rc<Command>, Option<Rc<str>>),
 }
 
 #[derive(Debug, Clone)]
@@ -74,6 +79,11 @@ pub enum Compound {
     /// Các cặp (điều kiện, thân) của `if` / `elif`, rồi nhánh `else`.
     If(Vec<(Program, Program)>, Option<Program>),
     For { var: String, items: Option<Vec<Word>>, body: Program },
+    /// `coproc [TÊN] lệnh` — chạy nền, nối stdin/stdout của lệnh với shell qua
+    /// `${TÊN[1]}` / `${TÊN[0]}`.
+    Coproc { name: String, body: Box<Command> },
+    /// `select tên [in từ…]; do …; done` — menu đánh số, đọc lựa chọn từ stdin.
+    Select { var: String, items: Option<Vec<Word>>, body: Program },
     ArithFor { init: String, cond: String, step: String, body: Program },
     While { cond: Program, body: Program, until: bool },
     Case { word: Word, arms: Vec<CaseArm> },
@@ -132,7 +142,7 @@ pub struct Program {
 }
 
 pub fn parse(tokens: &[Token]) -> Result<Program> {
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser { tokens, pos: 0, meta: crate::lexer::take_meta(tokens.len()) };
     let prog = p.parse_list(&[], false)?;
     if let Some(t) = p.peek() {
         return Err(anyhow!("lỗi cú pháp gần `{}`", describe(t)));
@@ -266,6 +276,7 @@ pub fn is_decl_command(name: &str) -> bool {
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    meta: Option<crate::lexer::TokenMeta>,
 }
 
 impl<'a> Parser<'a> {
@@ -422,6 +433,26 @@ impl<'a> Parser<'a> {
                     Compound::While { cond, body, until }
                 }
                 Some("for") => self.parse_for()?,
+                Some("coproc") if self.tokens.get(self.pos + 1).is_some_and(|t| matches!(t, Token::Word(_) | Token::LParen)) => {
+                    self.advance();
+                    // `coproc TÊN { …; }` — có tên chỉ khi theo sau là lệnh ghép.
+                    let mut name = "COPROC".to_string();
+                    if let (Some(Token::Word(w)), Some(next)) = (self.peek(), self.tokens.get(self.pos + 1)) {
+                        let compound_next = matches!(next, Token::LParen)
+                            || matches!(plain(Some(next)), Some("{" | "if" | "while" | "until" | "for" | "case" | "[[" | "select"));
+                        let candidate = crate::lexer::parts_to_source(w);
+                        if compound_next && !candidate.is_empty() && candidate.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                            name = candidate;
+                            self.advance();
+                        }
+                    }
+                    let body = self.parse_command()?;
+                    return Ok(Command::Compound(Box::new(Compound::Coproc { name, body: Box::new(body) }), Vec::new()));
+                }
+                Some("select") if matches!(self.tokens.get(self.pos + 1), Some(Token::Word(_))) => match self.parse_for()? {
+                    Compound::For { var, items, body } => Compound::Select { var, items, body },
+                    _ => return Err(anyhow!("select: cần dạng `select tên in …; do …; done`")),
+                },
                 Some("case") => self.parse_case()?,
                 Some("[[") => {
                     self.advance();
@@ -475,11 +506,18 @@ impl<'a> Parser<'a> {
         if self.peek().is_none() {
             return Err(incomplete("thiếu thân function"));
         }
+        let first = self.pos;
         let body = self.parse_command()?;
         if !matches!(body, Command::Compound(..)) {
             return Err(anyhow!("thân function `{}` phải là lệnh ghép (vd `{{ ...; }}`)", name));
         }
-        Ok(Command::FuncDef(name, Rc::new(body)))
+        let source = self.meta.as_ref().and_then(|m| {
+            let (start, _) = *m.spans.get(first)?;
+            let (_, end) = *m.spans.get(self.pos.checked_sub(1)?)?;
+            let text: String = m.source.get(start..end)?.iter().collect();
+            Some(Rc::from(text.trim()))
+        });
+        Ok(Command::FuncDef(name, Rc::new(body), source))
     }
 
     fn parse_redirects(&mut self) -> Result<Vec<Redirect>> {
@@ -544,6 +582,8 @@ impl<'a> Parser<'a> {
 
     fn parse_simple(&mut self) -> Result<SimpleCommand> {
         let mut cmd = SimpleCommand::default();
+        cmd.line = self.meta.as_ref().and_then(|m| m.lines.get(self.pos).copied()).unwrap_or(0);
+        let first = self.pos;
         loop {
             if let Some(r) = self.try_redirect()? {
                 cmd.redirects.push(r);
@@ -584,6 +624,12 @@ impl<'a> Parser<'a> {
                 Some(t) => Err(anyhow!("lỗi cú pháp gần `{}`", describe(t))),
             };
         }
+        cmd.text = self.meta.as_ref().and_then(|m| {
+            let (start, _) = *m.spans.get(first)?;
+            let (_, end) = *m.spans.get(self.pos.checked_sub(1)?)?;
+            let text: String = m.source.get(start..end)?.iter().collect();
+            Some(Rc::from(text.trim()))
+        });
         Ok(cmd)
     }
 
@@ -872,8 +918,8 @@ mod tests {
         assert!(matches!(compound("case x in\n  a) echo a\nesac"), Compound::Case { arms, .. } if arms.len() == 1));
         assert!(matches!(compound("{ a; b; }"), Compound::Group(_)));
         assert!(matches!(compound("(cd /; pwd)"), Compound::Subshell(_)));
-        assert!(matches!(first("f() { echo hi; }"), Command::FuncDef(n, _) if n == "f"));
-        assert!(matches!(first("function g { :; }"), Command::FuncDef(n, _) if n == "g"));
+        assert!(matches!(first("f() { echo hi; }"), Command::FuncDef(n, ..) if n == "f"));
+        assert!(matches!(first("function g { :; }"), Command::FuncDef(n, ..) if n == "g"));
         assert!(matches!(compound("[[ -f a && $x == y* ]]"), Compound::Cond(CondExpr::And(..))));
         assert!(matches!(compound("[[ v1.2 =~ ^v([0-9]+)\\.(.*)$ ]]"), Compound::Cond(CondExpr::Binary(_, op, _)) if op == "=~"));
         assert!(matches!(compound("((x++))"), Compound::Arith(e) if e == "x++"));

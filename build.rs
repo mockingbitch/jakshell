@@ -1,8 +1,8 @@
 //! Build script: nhúng thông tin version vào binary.
 //!
 //! Các biến môi trường tạo ra (đọc bằng `env!`):
-//!   JAKSH_VERSION       — `git describe --tags --always --dirty`
-//!                         fallback: CARGO_PKG_VERSION
+//!   JAKSH_VERSION       — `git describe --tags --always --dirty` nếu tag khớp
+//!                         Cargo.toml, ngược lại `v<CARGO_PKG_VERSION>-dev-g<hash>`
 //!   JAKSH_COMMIT_HASH   — git rev-parse HEAD (short)
 //!   JAKSH_COMMIT_DATE   — git log -1 --format=%ci
 //!   JAKSH_BUILD_DATE    — thời điểm build (UTC, ISO 8601)
@@ -11,8 +11,7 @@
 use std::process::Command;
 
 fn main() {
-    let version = git_describe()
-        .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "unknown".into()));
+    let version = version_string();
     let commit = git_output(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let commit_date = git_output(&["log", "-1", "--format=%ci"]).unwrap_or_else(|| "unknown".into());
     let build_date = chrono_now_iso();
@@ -23,14 +22,44 @@ fn main() {
     println!("cargo:rustc-env=JAKSH_COMMIT_DATE={}", commit_date);
     println!("cargo:rustc-env=JAKSH_BUILD_DATE={}", build_date);
     println!("cargo:rustc-env=JAKSH_RUSTC={}", rustc);
+    // Target triple — `jak self-update` dùng để tải đúng bản dựng sẵn.
+    println!("cargo:rustc-env=JAKSH_TARGET={}", std::env::var("TARGET").unwrap_or_else(|_| "unknown".into()));
 
     // Rebuild khi git state đổi.
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/refs/tags");
     println!("cargo:rerun-if-changed=.git/index");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     // Touch CHANGELOG để include_str! refresh khi đổi.
     println!("cargo:rerun-if-changed=CHANGELOG.md");
+}
+
+/// `git describe` khi tag gần nhất khớp Cargo.toml (hoặc mới hơn). Tag cũ hơn
+/// (đã nâng version nhưng chưa gắn tag) / không có tag → `v<Cargo>-dev-g<hash>`,
+/// để không bao giờ hiện số cũ và bị mời "cập nhật" xuống bản thấp hơn.
+fn version_string() -> String {
+    let pkg = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    let describe = git_describe();
+    if let Some(d) = &describe {
+        if semver(d).is_some_and(|tag| Some(tag) >= semver(&pkg)) {
+            return d.clone();
+        }
+    }
+    match (describe, git_output(&["rev-parse", "--short", "HEAD"])) {
+        (Some(d), Some(hash)) => {
+            let dirty = if d.ends_with("-dirty") { "-dirty" } else { "" };
+            format!("v{pkg}-dev-g{hash}{dirty}")
+        }
+        _ => format!("v{pkg}"),
+    }
+}
+
+/// (major, minor, patch) từ "v1.2.3-4-gabc" / "1.2.3"; None nếu không phải semver.
+fn semver(v: &str) -> Option<(u64, u64, u64)> {
+    let core = v.trim().trim_start_matches('v').split('-').next()?;
+    let mut it = core.split('.');
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next().unwrap_or("0").parse().ok()?))
 }
 
 fn git_describe() -> Option<String> {

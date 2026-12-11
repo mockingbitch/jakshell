@@ -22,7 +22,7 @@ const PATH_OK: &str = "\x1b[4m";
 const OPTION: &str = "\x1b[34m";
 
 const KEYWORDS: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while", "until", "case", "esac", "{", "}",
+    "if", "then", "else", "elif", "fi", "for", "select", "coproc", "in", "do", "done", "while", "until", "case", "esac", "{", "}",
     "[[", "]]", "function", "!", "time",
 ];
 
@@ -42,6 +42,7 @@ impl CommandCache {
         if crate::builtins::is_builtin(name)
             || shell.aliases.contains_key(name)
             || shell.functions.contains_key(name)
+            || shell.abbrs.contains_key(name)
             || name == "jak"
             || KEYWORDS.contains(&name)
         {

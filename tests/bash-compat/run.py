@@ -73,6 +73,12 @@ def main():
         with open(sys.argv[sys.argv.index("--json") + 1], "w") as f:
             json.dump(results, f, ensure_ascii=False, indent=1)
     shutil.rmtree(home, ignore_errors=True)
+    # `--max-fail N` (cho CI): exit 1 nếu số case lệch vượt quá N.
+    if "--max-fail" in sys.argv:
+        allowed = int(sys.argv[sys.argv.index("--max-fail") + 1])
+        if n - ok > allowed:
+            print(f"quá {allowed} case lệch cho phép", file=sys.stderr)
+            sys.exit(1)
 
 
 if __name__ == "__main__":

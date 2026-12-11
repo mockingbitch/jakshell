@@ -6,18 +6,22 @@
 //!     `jaksh --update-refresh` gọi mạng lấy tag mới nhất rồi ghi cache.
 //!   - Thông báo dựa trên cache: nếu cache (từ lần check trước) cho biết có
 //!     bản mới hơn → hiện thông báo ở LẦN mở shell kế tiếp.
-//!   - Hỏi cập nhật 1 LẦN cho mỗi version: Có / Để sau / Bỏ qua bản này / Không.
+//!   - Thông báo chỉ là 1 dòng, không hỏi (không đọc stdin), nhắc lại sau
+//!     `remind_hours`; `jak self-update --skip` để thôi nhắc về bản đó.
 //!
 //! Cache: `~/.config/jaksh/update-check.json`.
 
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 use std::cell::RefCell;
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::t;
 use crate::shell::Shell;
 
 /// Trạng thái lưu giữa các phiên để (a) giãn nhịp gọi mạng, (b) tôn trọng lựa
@@ -92,7 +96,7 @@ fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// true nếu `candidate` mới hơn `current` theo semver (parse fail → false).
-fn is_newer(candidate: &str, current: &str) -> bool {
+pub fn is_newer(candidate: &str, current: &str) -> bool {
     match (parse_semver(candidate), parse_semver(current)) {
         (Some(a), Some(b)) => a > b,
         _ => false,
@@ -105,7 +109,12 @@ fn is_newer(candidate: &str, current: &str) -> bool {
 /// tag mới nhất rồi ghi cache. KHÔNG in ra gì (mọi fd đã bị nuốt).
 pub fn refresh_blocking() {
     // Hỏi remote TRƯỚC (phần tốn thời gian). None nếu không có source / mạng lỗi.
-    let latest = crate::jak::source_dir().and_then(|src| query_latest_tag(&src));
+    // Bản cài bằng binary không có source repo → hỏi GitHub Releases.
+    let latest = match crate::jak::source_dir() {
+        Some(src) => query_latest_tag(&src),
+        None if crate::jak::is_binary_install() => crate::jak::latest_release_tag(),
+        None => None,
+    };
 
     // Đọc LẠI cache ngay trước khi ghi (không dùng snapshot cũ): nếu trong lúc
     // gọi mạng, prompt foreground đã lưu skip_version/remind_after thì giữ
@@ -221,7 +230,7 @@ pub fn startup_check(shell: &Rc<RefCell<Shell>>) {
         return;
     }
     // Không có source repo hợp lệ → không thể tự cập nhật, bỏ qua hẳn.
-    if crate::jak::source_dir().is_none() {
+    if crate::jak::source_dir().is_none() && !crate::jak::is_binary_install() {
         return;
     }
 
@@ -249,71 +258,34 @@ pub fn startup_check(shell: &Rc<RefCell<Shell>>) {
     notify(shell, &latest);
 }
 
+/// Một dòng thông báo — KHÔNG hỏi, không đọc stdin (không bao giờ nuốt lệnh
+/// người dùng gõ sẵn). Nhắc lại sau `remind_hours`; bỏ qua hẳn bản này bằng
+/// `jak self-update --skip`.
 fn notify(shell: &Rc<RefCell<Shell>>, latest: &str) {
-    let cur = current_version();
-    println!(
-        "\x1b[1;36m⬆ JakShell {}\x1b[0m đã có \x1b[2m(bạn đang dùng {}).\x1b[0m",
-        latest, cur
-    );
-
-    if !shell.borrow().update.prompt {
-        // Chế độ chỉ-nhắc: in 1 dòng, không hỏi.
-        println!(
-            "  \x1b[2mGõ \x1b[0m\x1b[36mjak update\x1b[0m\x1b[2m để cập nhật.\x1b[0m\n"
-        );
-        return;
-    }
-
-    // Xả type-ahead: bỏ mọi ký tự user lỡ gõ TRƯỚC khi prompt hiện (vd vừa mở
-    // terminal đã gõ luôn `ls<Enter>`). Không làm vậy thì read_line bên dưới
-    // nuốt mất lệnh đó làm "câu trả lời" cho prompt.
-    #[cfg(unix)]
-    unsafe {
-        libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
-    }
-
-    print!(
-        "  Cập nhật ngay? \x1b[2m[\x1b[0my\x1b[2m] có   [\x1b[0ml/Enter\x1b[2m] để sau   [\x1b[0ms\x1b[2m] bỏ qua bản này   [\x1b[0mn\x1b[2m] không\x1b[0m  "
-    );
-    let _ = std::io::stdout().flush();
-
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        println!();
-        return;
-    }
-    let ans = line.trim().to_lowercase();
-
-    // Đọc lại cache ngay trước khi ghi để không đè kết quả refresh nền vừa chạy.
+    let line = t("update.available")
+        .replace("{NEW}", latest)
+        .replace("{CUR}", current_version())
+        .replace("{CMD}", "\x1b[1mjak self-update\x1b[22m");
+    println!("\x1b[36m{}\x1b[0m", line);
+    println!("  \x1b[2m{}\x1b[0m", t("update.skip_hint").replace("{CMD}", "jak self-update --skip"));
+    let remind = shell.borrow().update.remind_hours.saturating_mul(3600);
     let mut cache = read_cache();
-    match ans.as_str() {
-        "y" | "yes" | "c" | "co" | "có" => {
-            println!();
-            let _ = crate::jak::run_self_update(shell);
-            // Binary đang chạy vẫn là bản cũ — self_update đã in lời nhắc mở
-            // terminal mới.
-        }
-        "s" | "skip" | "bo qua" | "bỏ qua" => {
-            cache.skip_version = latest.to_string();
-            write_cache(&cache);
-            println!(
-                "  \x1b[2mĐã bỏ qua {}. Sẽ chỉ nhắc lại khi có bản mới hơn.\x1b[0m\n",
-                latest
-            );
-        }
-        // Enter (rỗng) / "l" / "later" → để sau: im trong remind_hours.
-        "" | "l" | "later" | "de sau" | "để sau" => {
-            let remind = shell.borrow().update.remind_hours.saturating_mul(3600);
-            cache.remind_after = now_secs().saturating_add(remind);
-            write_cache(&cache);
-            println!("  \x1b[2mOK, sẽ nhắc lại sau.\x1b[0m\n");
-        }
-        // "n"/"không" HOẶC input lạ (gõ nhầm / lệnh bị nuốt) → chỉ im PHIÊN này,
-        // KHÔNG snooze, để lệnh gõ nhầm không vô tình hoãn thông báo.
-        _ => {
-            println!();
-        }
+    cache.remind_after = now_secs().saturating_add(remind);
+    write_cache(&cache);
+}
+
+/// `jak self-update --skip`: thôi nhắc về bản mới nhất đã biết.
+pub fn skip_latest() -> i32 {
+    let mut cache = read_cache();
+    let latest = cache.latest_version.trim().to_string();
+    if latest.is_empty() || !is_newer(&latest, current_version()) {
+        println!("{}", t("update.nothing_to_skip"));
+        return 0;
     }
+    cache.skip_version = latest.clone();
+    write_cache(&cache);
+    println!("{}", t("update.skipped").replace("{V}", &latest));
+    0
 }
 
 #[cfg(test)]

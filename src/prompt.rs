@@ -3,17 +3,47 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub fn render(shell: &Shell) -> String {
+    render_template(shell, &shell.prompt_template)
+}
+
+/// Prompt bên phải (`rprompt` trong cấu hình) — rỗng nếu không đặt.
+pub fn render_right(shell: &Shell) -> String {
+    if shell.rprompt_template.is_empty() {
+        return String::new();
+    }
+    render_template(shell, &shell.rprompt_template)
+}
+
+/// Prompt thu gọn thay cho prompt đầy đủ sau khi Enter (`[ui] transient_prompt`).
+pub fn render_transient(shell: &Shell) -> String {
+    render_template(shell, &shell.transient_template)
+}
+
+/// Thời lượng gọn cho prompt: `850ms`, `3.2s`, `2m15s`, `1h02m`.
+fn short_duration(ms: u64) -> String {
+    match ms {
+        0..=999 => format!("{}ms", ms),
+        1_000..=59_999 => format!("{:.1}s", ms as f64 / 1000.0),
+        60_000..=3_599_999 => format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000),
+        _ => format!("{}h{:02}m", ms / 3_600_000, (ms % 3_600_000) / 60_000),
+    }
+}
+
+fn render_template(shell: &Shell, template: &str) -> String {
     let theme = &shell.theme;
-    let template = shell.prompt_template.clone();
+    let template = template.to_string();
 
     let cwd = shell.cwd.display().to_string();
     let cwd_short = shorten_cwd(&cwd);
-    let git = git_segment(&shell.cwd, theme);
+    // `git status` chỉ chạy khi template thật sự dùng `{git}`.
+    let git = if template.contains("{git}") { git_segment(&shell.cwd, theme) } else { String::new() };
     let status = shell.last_status();
+    let now = chrono::Local::now();
+    let jobs = shell.jobs.len();
     let arrow = if status == 0 {
-        format!("{}{}{}", theme.success_ansi(), theme.arrow, "\x1b[0m")
+        format!("{}{}{}", theme.success_ansi(), theme.arrow, crate::term::sgr("\x1b[0m"))
     } else {
-        format!("{}{}{}", theme.error_ansi(), theme.arrow, "\x1b[0m")
+        format!("{}{}{}", theme.error_ansi(), theme.arrow, crate::term::sgr("\x1b[0m"))
     };
 
     template
@@ -21,15 +51,21 @@ pub fn render(shell: &Shell) -> String {
         .replace("{success}", theme.success_ansi())
         .replace("{error}", theme.error_ansi())
         .replace("{dim}", theme.dim_ansi())
-        .replace("{reset}", "\x1b[0m")
+        .replace("{reset}", crate::term::sgr("\x1b[0m"))
         .replace("{cwd_short}", &cwd_short)
         .replace("{cwd}", &cwd)
         .replace("{git}", &git)
         .replace("{arrow}", &arrow)
         .replace("{status}", &status.to_string())
+        .replace("{time}", &now.format("%H:%M:%S").to_string())
+        .replace("{date}", &now.format("%d/%m").to_string())
+        .replace("{duration}", &short_duration(shell.last_duration_ms))
+        .replace("{jobs}", &if jobs > 0 { jobs.to_string() } else { String::new() })
+        .replace("{user}", &shell.get_var("USER").unwrap_or_default())
+        .replace("{host}", &shell.get_var("HOSTNAME").unwrap_or_default())
 }
 
-fn shorten_cwd(cwd: &str) -> String {
+pub fn shorten_cwd(cwd: &str) -> String {
     if let Some(home) = dirs::home_dir() {
         let h = home.display().to_string();
         if cwd == h {
@@ -98,12 +134,12 @@ fn render_git_info(info: &GitInfo, theme: &crate::theme::Theme) -> String {
         return String::new();
     }
     let dim = theme.dim_ansi();
-    let reset = if theme.use_color { "\x1b[0m" } else { "" };
-    let yellow = if theme.use_color { "\x1b[33m" } else { "" };
-    let red = if theme.use_color { "\x1b[31m" } else { "" };
-    let green = if theme.use_color { "\x1b[32m" } else { "" };
-    let cyan = if theme.use_color { "\x1b[36m" } else { "" };
-    let magenta = if theme.use_color { "\x1b[35m" } else { "" };
+    let reset = if crate::term::color_on() { "\x1b[0m" } else { "" };
+    let yellow = if crate::term::color_on() { "\x1b[33m" } else { "" };
+    let red = if crate::term::color_on() { "\x1b[31m" } else { "" };
+    let green = if crate::term::color_on() { "\x1b[32m" } else { "" };
+    let cyan = if crate::term::color_on() { "\x1b[36m" } else { "" };
+    let magenta = if crate::term::color_on() { "\x1b[35m" } else { "" };
 
     let mut out = String::new();
     out.push(' ');

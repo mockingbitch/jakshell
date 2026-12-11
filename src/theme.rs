@@ -182,19 +182,19 @@ pub fn describe(name: &str) -> &'static str {
 
 impl Theme {
     pub fn accent_ansi(&self) -> &'static str {
-        if !self.use_color { return ""; }
+        if !self.use_color || !crate::term::color_on() { return ""; }
         color_to_ansi(&self.accent)
     }
     pub fn success_ansi(&self) -> &'static str {
-        if !self.use_color { return ""; }
+        if !self.use_color || !crate::term::color_on() { return ""; }
         color_to_ansi(&self.success)
     }
     pub fn error_ansi(&self) -> &'static str {
-        if !self.use_color { return ""; }
+        if !self.use_color || !crate::term::color_on() { return ""; }
         color_to_ansi(&self.error)
     }
     pub fn dim_ansi(&self) -> &'static str {
-        if !self.use_color { return ""; }
+        if !self.use_color || !crate::term::color_on() { return ""; }
         color_to_ansi(&self.dim)
     }
 }

@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build.rs dùng `git describe` để lấy version
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # macOS chỉ có bash 3.2; bộ so sánh cần bash 5 (mảng kết hợp, nameref, coproc…).
+      - name: Install bash 5 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Syntax check of example rc
+        run: target/debug/jaksh --check examples/jakshrc
+
+      # 2 case lệch đã biết (`type`, `alias-noninteractive`) — xem docs/bash-gap-audit.md.
+      - name: bash-compat (so với bash)
+        if: runner.os == 'Linux'
+        run: python3 tests/bash-compat/run.py target/debug/jaksh --max-fail 2
+
+      # Tiện ích BSD trên macOS khác GNU ở vài case → chỉ báo cáo, không chặn.
+      - name: bash-compat (macOS, không chặn)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          bash --version | head -1
+          python3 tests/bash-compat/run.py target/debug/jaksh --max-fail 2
+
+      - name: Interactive suites (pty)
+        if: runner.os == 'Linux'
+        run: |
+          python3 tests/bash-compat/signals.py target/debug/jaksh
+          python3 tests/bash-compat/repl.py target/debug/jaksh
+          python3 tests/bash-compat/history.py target/debug/jaksh
+          python3 tests/bash-compat/nested.py target/debug/jaksh
+          python3 tests/bash-compat/features.py target/debug/jaksh
+
+      - name: Interactive suites (macOS, không chặn)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          python3 tests/bash-compat/signals.py target/debug/jaksh
+          python3 tests/bash-compat/repl.py target/debug/jaksh
+          python3 tests/bash-compat/features.py target/debug/jaksh

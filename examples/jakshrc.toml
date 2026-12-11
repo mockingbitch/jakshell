@@ -2,8 +2,14 @@
 # Mọi mục đều tuỳ chọn. Xoá hoặc comment để dùng mặc định.
 
 # Khuôn prompt. Các biến: {accent} {success} {error} {dim} {reset}
-# {cwd} {cwd_short} {git} {arrow} {status}
+# {cwd} {cwd_short} {git} {arrow} {status} {time} {date} {duration} {jobs} {user} {host}
 prompt = "{accent}{cwd_short}{reset}{git} {arrow} "
+# Prompt phải: hiện ở mép phải dòng lệnh, tự ẩn khi dòng đang gõ chạm tới.
+# Rỗng = tắt. Ví dụ: "{dim}{duration} {time}{reset}"
+rprompt = ""
+# Prompt thu gọn: sau khi Enter, prompt của lệnh vừa chạy được thay bằng bản
+# ngắn này (chỉ khi [ui] transient_prompt = true).
+transient = "{arrow} "
 
 [theme]
 accent = "bright_cyan"
@@ -31,6 +37,18 @@ syntax_highlight = true
 # Hỏi xác nhận trước lệnh nguy hiểm (rm -rf /, chmod -R 777 /, dd of=/dev/sda,
 # git push --force lên main, fork bomb…).
 confirm_dangerous = true
+# Lệnh chạy từ N giây trở lên → khi xong rung chuông + thông báo desktop
+# (notify-send / osascript). 0 = tắt.
+notify_after_secs = 30
+# Không thông báo cho các lệnh này (vim, less, ssh, top… đã tự bỏ qua).
+notify_ignore = []
+# OSC 7 (thư mục hiện tại) + OSC 133 (đánh dấu prompt / output) cho terminal
+# hiện đại: tab mới mở đúng thư mục, nhảy giữa các prompt.
+terminal_integration = true
+# Đặt tiêu đề cửa sổ = thư mục hiện tại / lệnh đang chạy.
+title = true
+# Thay prompt đầy đủ của lệnh đã chạy bằng bản `transient` ở trên.
+transient_prompt = false
 
 [history]
 # Số lệnh tối đa giữ trong lịch sử (như HISTSIZE của bash).
@@ -45,9 +63,9 @@ share = false
 [timing]
 # Hiển thị thời gian thực thi sau mỗi lệnh
 enabled = true
-# Chỉ hiện nếu thời gian >= ngưỡng này (ms). 0 = luôn hiện.
-# Thử 200 hoặc 500 nếu thấy nhiễu với lệnh nhanh.
-threshold_ms = 0
+# Chỉ hiện thời gian nếu lệnh chạy >= ngưỡng này (ms). 0 = luôn hiện.
+# Lệnh lỗi chạy nhanh hơn ngưỡng vẫn được báo "✗ exit N".
+threshold_ms = 1000
 # Khi exit code != 0, có in thêm "✗ exit N" không.
 show_status = true
 # Khi lệnh fail, in gợi ý giải thích mã exit (126/2/130/137/…)
@@ -69,11 +87,9 @@ name = ""
 check = true
 # Tối thiểu bao nhiêu giờ giữa 2 lần gọi mạng kiểm tra.
 interval_hours = 24
-# Khi chọn "để sau" (l/Enter): im trong bao nhiêu giờ rồi mới nhắc lại.
-remind_hours = 8
-# true = hỏi tương tác (có / để sau / bỏ qua / không).
-# false = chỉ in 1 dòng nhắc "gõ jak update", không hỏi.
-prompt = true
+# Có bản mới thì in 1 dòng nhắc (không hỏi, không chờ nhập); sau đó im bao
+# nhiêu giờ rồi mới nhắc lại. Thôi nhắc về bản đó: `jak self-update --skip`.
+remind_hours = 24
 
 [news]
 # `jak news` — crawl tin từ RSS rồi dùng AI (Claude) phân loại + tóm tắt.
@@ -95,6 +111,31 @@ ai = true
 # API key Anthropic. KHUYẾN NGHỊ: để rỗng ở đây và đặt env ANTHROPIC_API_KEY
 # (env được ưu tiên). Chỉ điền vào đây nếu bạn chấp nhận key nằm trong file config.
 api_key = ""
+
+[ai]
+# `jak ask "<mô tả>"` (mô tả → lệnh shell) và `jak fix` (giải thích lệnh vừa lỗi).
+# Chỉ gọi mạng khi bạn gõ 2 lệnh này; luôn hỏi trước khi chạy lệnh được đề xuất.
+enabled = true
+# Model Claude. Mặc định claude-opus-5-5; muốn rẻ / nhanh hơn: "claude-haiku-5-5".
+model = "claude-opus-5-5"
+# Mức suy nghĩ: low | medium | high. low là đủ cho việc sinh 1 lệnh.
+effort = "low"
+# API key Anthropic. KHUYẾN NGHỊ: để rỗng và đặt env ANTHROPIC_API_KEY.
+# Rỗng ở đây và không có env → dùng [news] api_key nếu có.
+api_key = ""
+
+[autoenv]
+# Tự nạp biến từ .jakenv / .env khi vào thư mục (và gỡ khi rời). File phải
+# được `jak trust` trước; đổi nội dung là phải trust lại.
+enabled = true
+files = [".jakenv", ".env"]
+
+[abbr]
+# Abbreviation kiểu fish: gõ `gst` + dấu cách ở vị trí tên lệnh → dòng lệnh đổi
+# thành lệnh đầy đủ (nhìn thấy, sửa được, lịch sử lưu lệnh thật).
+gst = "git status"
+gco = "git checkout"
+gcm = "git commit -m"
 
 [aliases]
 ll = "ls -lah"

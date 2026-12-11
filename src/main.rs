@@ -1,8 +1,39 @@
+/// `println!` / `print!` / `eprintln!` / `eprint!` cho chữ giao diện của
+/// jaksh: bỏ màu khi `NO_COLOR`, `[theme] use_color = false`, `TERM=dumb` hoặc
+/// output không phải terminal. Các module chỉ in giao diện nhập lại dưới tên
+/// gốc (`use crate::{cprintln as println, …}`); chỗ in dữ liệu của người dùng
+/// (echo, printf, declare…) vẫn dùng macro chuẩn để giữ nguyên từng byte.
+#[macro_export]
+macro_rules! cprintln {
+    () => { ::std::println!() };
+    ($($arg:tt)*) => { ::std::println!("{}", $crate::term::paint_out(&::std::format!($($arg)*))) };
+}
+#[macro_export]
+macro_rules! cprint {
+    ($($arg:tt)*) => { ::std::print!("{}", $crate::term::paint_out(&::std::format!($($arg)*))) };
+}
+#[macro_export]
+macro_rules! ceprintln {
+    () => { ::std::eprintln!() };
+    ($($arg:tt)*) => { ::std::eprintln!("{}", $crate::term::paint_err(&::std::format!($($arg)*))) };
+}
+#[macro_export]
+macro_rules! ceprint {
+    ($($arg:tt)*) => { ::std::eprint!("{}", $crate::term::paint_err(&::std::format!($($arg)*))) };
+}
+
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
+
+mod abbr;
+mod ai;
 mod arith;
+mod autoenv;
 mod bookmark;
 mod builtins;
 mod check;
 mod completion;
+mod compspec;
 mod cond;
 mod config;
 mod executor;
@@ -10,6 +41,7 @@ mod expand;
 mod explain;
 mod findcmd;
 mod highlight;
+mod hooks;
 mod histstore;
 mod fuzzy;
 mod history;
@@ -20,15 +52,19 @@ mod jobctl;
 mod lexer;
 mod markdown;
 mod news;
+mod notify;
 mod parser;
 mod pretty;
 mod prompt;
 mod redirect;
 mod safety;
 mod shell;
+mod stats;
 mod suggest;
+mod term;
 mod theme;
 mod update;
+mod zjump;
 
 use anyhow::Result;
 use chrono::{Datelike, Timelike};
@@ -129,6 +165,11 @@ fn main() -> Result<()> {
         rustyline::KeyEvent::ctrl('R'),
         rustyline::EventHandler::Conditional(Box::new(PromptAction::Search)),
     );
+    // Dấu cách: bung abbreviation đứng ở vị trí tên lệnh (`gs ` → `git status `).
+    rl.bind_sequence(
+        rustyline::KeyEvent(rustyline::KeyCode::Char(' '), rustyline::Modifiers::NONE),
+        rustyline::EventHandler::Conditional(Box::new(abbr::SpaceExpander)),
+    );
     if shell.borrow().ui.edit_mode == "vi" {
         use rustyline::config::Configurer;
         rl.set_edit_mode(rustyline::EditMode::Vi);
@@ -154,12 +195,28 @@ fn main() -> Result<()> {
     let mut first_prompt = true;
     // Lệnh chọn từ Ctrl-R — đặt sẵn lên prompt kế tiếp để sửa / Enter.
     let mut initial: Option<String> = None;
+    let mut last_cwd = shell.borrow().cwd.clone();
     loop {
         if first_prompt {
             first_prompt = false;
         } else if initial.is_none() {
             print_block_separator(&shell.borrow());
         }
+        // `jak ask` chọn "sửa trước": đặt lệnh lên prompt.
+        if let Some(text) = shell.borrow_mut().prefill_request.take() {
+            initial = Some(text);
+        }
+        // Hook + tự nạp env theo thư mục, rồi báo terminal (thư mục, đầu prompt).
+        let cwd_now = shell.borrow().cwd.clone();
+        if cwd_now != last_cwd {
+            last_cwd = cwd_now;
+            hooks::chpwd(&shell);
+        }
+        term::refresh_color(&shell.borrow());
+        autoenv::sync(&shell);
+        hooks::precmd(&shell);
+        term::before_prompt(&shell.borrow());
+        abbr::sync(&shell.borrow().abbrs);
         // Lệnh các phiên khác vừa chạy: luôn vào `history` / Ctrl-R; vào ↑ khi share.
         let share = shell.borrow().history_cfg.share;
         for e in store.poll() {
@@ -170,6 +227,10 @@ fn main() -> Result<()> {
         }
 
         let prompt_str = prompt::render(&shell.borrow());
+        if let Some(h) = rl.helper() {
+            let sh = shell.borrow();
+            h.set_prompt_extras(prompt::render_right(&sh), &prompt_str, term::prompt_end(&sh));
+        }
         let raw = match initial.take() {
             Some(text) => rl.readline_with_initial(&prompt_str, (&text, "")),
             None => rl.readline(&prompt_str),
@@ -192,7 +253,7 @@ fn main() -> Result<()> {
                 Some((PromptAction::Search, query)) => {
                     let (cwd, color) = {
                         let sh = shell.borrow();
-                        (sh.cwd.display().to_string(), sh.theme.use_color)
+                        (sh.cwd.display().to_string(), crate::term::color_on())
                     };
                     let picked = fuzzy::pick(&shell.borrow().history, &query, &cwd, color);
                     initial = Some(picked.unwrap_or(query));
@@ -208,6 +269,23 @@ fn main() -> Result<()> {
                 if line.trim().is_empty() {
                     continue;
                 }
+                // Prompt thu gọn: thay prompt đầy đủ vừa vẽ bằng bản ngắn.
+                if shell.borrow().ui.transient_prompt && term::is_capable() {
+                    let sh = shell.borrow();
+                    let shown = match rl.helper() {
+                        Some(h) if sh.ui.syntax_highlight && crate::term::color_on() => h.highlight_plain(&line),
+                        _ => line.clone(),
+                    };
+                    term::redraw_transient(&prompt_str, &prompt::render_transient(&sh), &line, &shown);
+                }
+                // Enter ngay sau abbr (`gs⏎`) → bung như khi gõ dấu cách.
+                let line = match abbr::expand_line(&line, &shell.borrow().abbrs) {
+                    Some(expanded) => {
+                        println!("{}", expanded);
+                        expanded
+                    }
+                    None => line,
+                };
                 // `!!`, `!$`, `!N`, … — mở rộng TRƯỚC khi lưu (như bash: lịch sử
                 // giữ lệnh đã mở rộng) và in lại dòng thật sẽ chạy.
                 let line = {
@@ -258,7 +336,7 @@ fn main() -> Result<()> {
                 if shell.borrow().ui.confirm_dangerous {
                     if let Some(reason) = safety::danger(&line) {
                         eprintln!("\x1b[1;31m⚠ Lệnh nguy hiểm: {reason}\x1b[0m");
-                        let answer = rl.readline("\x1b[33m  Vẫn chạy? [y/N] \x1b[0m").unwrap_or_default();
+                        let answer = rl.readline(&term::paint_live("\x1b[33m  Vẫn chạy? [y/N] \x1b[0m")).unwrap_or_default();
                         if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes" | "có" | "co") {
                             eprintln!("\x1b[2m  Đã huỷ. (tắt hỏi: [ui] confirm_dangerous = false)\x1b[0m");
                             shell.borrow_mut().set_last_status(1);
@@ -267,6 +345,8 @@ fn main() -> Result<()> {
                     }
                 }
 
+                hooks::preexec(&shell, &line);
+                term::before_exec(&shell.borrow(), &line);
                 let started = Instant::now();
                 let result = run_line(&shell, &line);
                 let elapsed = started.elapsed();
@@ -274,6 +354,20 @@ fn main() -> Result<()> {
                     Ok(code) => *code,
                     Err(_) => 1,
                 };
+                term::after_exec(&shell.borrow(), code);
+                {
+                    // `jak fix` / `jak ask` không tự ghi đè "lệnh vừa lỗi".
+                    let mut sh = shell.borrow_mut();
+                    let helper = line.trim_start().starts_with("jak fix") || line.trim_start().starts_with("jak ask");
+                    if !helper {
+                        sh.last_line = line.clone();
+                        sh.last_line_status = code;
+                    }
+                    sh.last_duration_ms = elapsed.as_millis() as u64;
+                }
+                if notify::should_notify(&shell.borrow(), &line, elapsed.as_secs(), code) {
+                    notify::send(&line, elapsed.as_secs(), code);
+                }
 
                 // Ghi lịch sử kèm exit code + thời lượng (trừ khi lệnh vừa xoá lịch sử).
                 let cleared = shell.borrow().history_clear_requested;
@@ -441,8 +535,8 @@ fn print_block_separator(shell: &Shell) {
         let width = crossterm::terminal::size()
             .map(|(w, _)| w as usize)
             .unwrap_or(80);
-        let dim = if shell.theme.use_color { "\x1b[2m" } else { "" };
-        let reset = if shell.theme.use_color { "\x1b[0m" } else { "" };
+        let dim = if crate::term::color_on() { "\x1b[2m" } else { "" };
+        let reset = if crate::term::color_on() { "\x1b[0m" } else { "" };
         println!("{dim}{}{reset}", "─".repeat(width));
     }
 }
@@ -453,14 +547,19 @@ fn print_timing(shell: &Shell, elapsed: std::time::Duration, code: i32) {
         return;
     }
     let ms = elapsed.as_millis() as u64;
+    let failed = cfg.show_status && code != 0;
+    let dim = if crate::term::color_on() { "\x1b[2m" } else { "" };
+    let red = if crate::term::color_on() { "\x1b[31m" } else { "" };
+    let reset = if crate::term::color_on() { "\x1b[0m" } else { "" };
+    // Lệnh nhanh hơn ngưỡng: im lặng nếu thành công; lỗi thì vẫn báo exit code.
     if ms < cfg.threshold_ms {
+        if failed {
+            eprintln!("{red}✗ exit {code}{reset}");
+        }
         return;
     }
     let duration = format_duration(elapsed);
-    let dim = if shell.theme.use_color { "\x1b[2m" } else { "" };
-    let red = if shell.theme.use_color { "\x1b[31m" } else { "" };
-    let reset = if shell.theme.use_color { "\x1b[0m" } else { "" };
-    if cfg.show_status && code != 0 {
+    if failed {
         eprintln!("{dim}⏱  {duration}{reset}  {red}✗ exit {code}{reset}");
     } else {
         eprintln!("{dim}⏱  {duration}{reset}");
@@ -491,20 +590,34 @@ fn print_failure_hint(shell: &Shell, line: &str, code: i32) {
         return;
     }
 
-    let dim = if shell.theme.use_color { "\x1b[2m" } else { "" };
-    let yellow = if shell.theme.use_color { "\x1b[33m" } else { "" };
-    let reset = if shell.theme.use_color { "\x1b[0m" } else { "" };
-    let bold = if shell.theme.use_color { "\x1b[1m" } else { "" };
+    let dim = if crate::term::color_on() { "\x1b[2m" } else { "" };
+    let yellow = if crate::term::color_on() { "\x1b[33m" } else { "" };
+    let reset = if crate::term::color_on() { "\x1b[0m" } else { "" };
+    let bold = if crate::term::color_on() { "\x1b[1m" } else { "" };
 
     let reason = explain_exit_code(code);
     eprintln!("{yellow}💡{reset} {dim}{reason}{reset}");
 
     // Gợi ý xem help — chỉ cho mã 1, 2, 64-78 (sysexits).
     if matches!(code, 1 | 2 | 64..=78) && !cmd.is_empty() {
-        eprintln!(
-            "   {dim}{}{reset} {bold}{cmd} --help{reset}{dim}  hoặc  {reset}{bold}man {cmd}{reset}",
-            i18n::t("hint.try"),
-        );
+        // Alias (vd `ls` → `ls --color=auto -p`): gợi ý cho lệnh thật phía sau.
+        let cmd = match shell.aliases.get(&cmd).and_then(|v| v.split_whitespace().next()) {
+            Some(target) => target.to_string(),
+            None => cmd.clone(),
+        };
+        let own = |text: &str| eprintln!("   {dim}{}{reset} {bold}{text}{reset}", i18n::t("hint.try"));
+        match cmd.as_str() {
+            // `jak` tự in lỗi + cách dùng rồi — không gợi ý thêm (cũng không có man).
+            "jak" => {}
+            "z" | "abbr" => own(&format!("{cmd} --help")),
+            // Builtin / function: `--help` và `man` đều không áp dụng.
+            c if builtins::is_builtin(c) || shell.functions.contains_key(c) => {}
+            _ => {
+                let a = format!("{reset}{bold}{cmd} --help{reset}{dim}");
+                let b = format!("{reset}{bold}man {cmd}{reset}");
+                eprintln!("   {dim}{}{reset}", i18n::t("hint.try_help").replace("{A}", &a).replace("{B}", &b));
+            }
+        }
     }
     // Gợi ý chmod cho 126
     if code == 126 && !cmd.is_empty() {

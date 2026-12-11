@@ -24,7 +24,7 @@ def rd(fd, t):
             try: out+=os.read(fd,65536)
             except OSError: break
     return out.decode(errors="replace")
-def clean(s): return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\r","",s)
+def clean(s): return re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\r","",s)
 def send(fd, s, t=0.7): os.write(fd, s.encode() if isinstance(s,str) else s); return rd(fd, t)
 res=[]
 a, fa = spawn(); b, fb = spawn(); rd(fa, 2.5); rd(fb, 2.5)

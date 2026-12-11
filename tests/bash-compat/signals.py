@@ -10,7 +10,7 @@ import os, pty, re, select, signal, sys, tempfile, time
 
 SHELL = sys.argv[1]
 HOME = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix="home-")
-ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
+ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]|\r")
 
 
 class Sh:

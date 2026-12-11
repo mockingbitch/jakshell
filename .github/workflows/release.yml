@@ -1,0 +1,109 @@
+name: Release
+
+# Đẩy tag `vX.Y.Z` → build binary cho Linux/macOS (x86_64 + arm64) và đính vào
+# GitHub Release. `bootstrap.sh` và `jak self-update` tải các file này:
+#   jaksh-<target>.tar.gz  +  jaksh-<target>.tar.gz.sha256
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag đã có cần build lại (vd v1.2.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Runner cũ nhất còn hỗ trợ → binary chạy được trên glibc cũ hơn.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0 # `git describe` → version nhúng trong binary
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test
+        # x86_64-apple-darwin chạy qua Rosetta trên runner arm64.
+        run: |
+          bin=target/${{ matrix.target }}/release/jaksh
+          "$bin" --version
+          test "$("$bin" -c 'echo $((6*7))')" = 42
+
+      - name: Package
+        run: |
+          asset="jaksh-${{ matrix.target }}"
+          mkdir -p "dist/$asset/examples"
+          cp "target/${{ matrix.target }}/release/jaksh" "dist/$asset/"
+          cp README.md CHANGELOG.md LICENSE "dist/$asset/"
+          cp examples/jakshrc examples/jakshrc.toml "dist/$asset/examples/"
+          tar -C "dist/$asset" -czf "dist/$asset.tar.gz" .
+          cd dist
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$asset.tar.gz" > "$asset.tar.gz.sha256"
+          else
+            shasum -a 256 "$asset.tar.gz" > "$asset.tar.gz.sha256"
+          fi
+          cat "$asset.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jaksh-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release notes từ CHANGELOG
+        run: |
+          # Phần `## [vX.Y.Z]` tương ứng tag; không có thì để trống.
+          awk -v tag="$TAG" '
+            /^## \[/ { on = (index($0, "[" tag "]") > 0) ; if (on) next }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          wc -l notes.md
+
+      - name: Create / update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "JakShell $TAG" --notes-file notes.md
+          fi

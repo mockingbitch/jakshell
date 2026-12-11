@@ -15,6 +15,8 @@
 //!   - `render(md: &str) -> String` — trả về chuỗi đã ANSI hoá
 //!   - `print(md: &str)` — in thẳng ra stdout
 
+#[allow(unused_imports)]
+use crate::{ceprint as eprint, ceprintln as eprintln, cprint as print, cprintln as println};
 const RESET: &str = "\x1b[0m";
 const BOLD: &str = "\x1b[1m";
 const DIM: &str = "\x1b[2m";
