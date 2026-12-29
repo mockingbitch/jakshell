@@ -18,6 +18,7 @@ pub const BUILTINS: &[&str] = &[
     "read", "command", "type", "hash", "builtin", ":", "break", "continue", "return",
     "local", "let", "test", "[", "shopt", "getopts", "mapfile", "readarray", "printf",
     "trap", "pushd", "popd", "dirs", "umask", "ulimit", "times", "fc", "z", "abbr",
+    "complete", "compopt",
 ];
 
 /// Từ khoá của shell (cho `type`).
@@ -86,6 +87,7 @@ pub fn run(shell: &Rc<RefCell<Shell>>, argv: &[String], redirects: &[Redirect]) 
         "let" => script::let_(shell, &args),
         "test" | "[" => crate::cond::test_builtin(shell, cmd, &args),
         "shopt" => script::shopt(shell, &args),
+        "complete" | "compopt" => script::complete(&args),
         "getopts" => script::getopts(shell, &args),
         "mapfile" | "readarray" => script::mapfile(shell, &args),
         "printf" => script::printf(shell, &args),
@@ -541,6 +543,13 @@ fn set(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     Ok(0)
 }
 
+/// Tên `set -o` của bash mà jaksh nhận nhưng không có tác dụng.
+const HARMLESS_SET_O: [&str; 20] = [
+    "vi", "emacs", "history", "posix", "monitor", "braceexpand", "hashall", "histexpand",
+    "interactive-comments", "ignoreeof", "notify", "functrace", "errtrace", "nolog", "onecmd", "physical",
+    "privileged", "verbose", "keyword", "noexec",
+];
+
 /// `set -o tên` / `set +o tên`. Tuỳ chọn bash chưa có tác dụng ở jaksh (vi,
 /// emacs, history…) được nhận im lặng để `.bashrc` / script không hỏng.
 fn set_named_option(shell: &Rc<RefCell<Shell>>, name: &str, on: bool) -> Result<()> {
@@ -550,12 +559,7 @@ fn set_named_option(shell: &Rc<RefCell<Shell>>, name: &str, on: bool) -> Result<
         shell.borrow_mut().edit_mode_request = Some(mode.to_string());
         return Ok(());
     }
-    const HARMLESS: [&str; 20] = [
-        "vi", "emacs", "history", "posix", "monitor", "braceexpand", "hashall", "histexpand",
-        "interactive-comments", "ignoreeof", "notify", "functrace", "errtrace", "nolog", "onecmd", "physical",
-        "privileged", "verbose", "keyword", "noexec",
-    ];
-    if shell.borrow_mut().opts.set(name, on) || HARMLESS.contains(&name) {
+    if shell.borrow_mut().opts.set(name, on) || HARMLESS_SET_O.contains(&name) {
         return Ok(());
     }
     Err(anyhow!("set: {}: tên tuỳ chọn không hợp lệ", name))
@@ -1067,6 +1071,13 @@ fn type_(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     Ok(code)
 }
 
+/// Gói `bash-completion` của hệ thống (nạp từ `.bashrc` mặc định của Ubuntu /
+/// Debian). Chỉ phục vụ Tab của bash; jaksh có completion riêng nên bỏ qua,
+/// đỡ gần 1 giây và hàng trăm function thừa.
+fn is_system_bash_completion(path: &str) -> bool {
+    path == "/etc/bash_completion" || path.ends_with("/share/bash-completion/bash_completion")
+}
+
 fn source(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     let path = args.first().ok_or_else(|| anyhow!("dùng: source <tệp> [đối số...]"))?;
     // File cấu hình TOML chạy như script sẽ thực thi các giá trị alias trong đó
@@ -1074,6 +1085,9 @@ fn source(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     if path.to_ascii_lowercase().ends_with(".toml") {
         crate::ceprintln!("\x1b[33mjaksh: source: {}\x1b[0m", crate::i18n::t("source.toml").replace("{F}", path));
         return Ok(1);
+    }
+    if is_system_bash_completion(path) {
+        return Ok(0);
     }
     let content = std::fs::read_to_string(path).map_err(|e| anyhow!("source: {}: {}", path, e))?;
     // Có đối số → tạm thay tham số vị trí trong lúc chạy file (như bash).

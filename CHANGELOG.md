@@ -7,6 +7,16 @@ tuân thủ [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [v1.2.1] — `source ~/.bashrc` không còn báo lỗi
+
+### Đã sửa
+
+- **`source ~/.bashrc` mặc định của Ubuntu / Debian không còn báo loạt lỗi** — `shopt` nhận cờ gộp và `-o` (`shopt -oq posix`, `shopt -po monitor`); có `complete` / `compopt` (nhận nhưng không có tác dụng, vì jaksh có Tab completion riêng); gói `bash-completion` của hệ thống được bỏ qua khi `source`.
+- `$biến` và `$(lệnh)` bên trong ngoặc extglob được expand: `[[ $x == +($y) ]]`, `*.@($ext)`.
+- Phần trong nháy có `(` `)` `|` khớp nguyên văn khi pattern có extglob.
+
+---
+
 ## [v1.2.0] — Trợ lý AI, bản dựng sẵn, và những thứ còn thiếu so với zsh / fish
 
 Bản này lấp các khoảng trống lớn nhất khi dùng jaksh hằng ngày: cài không cần Rust, nhảy thư mục, abbreviation, hook cho direnv, tích hợp terminal, và trợ lý AI ngay trong shell. Đối chiếu tự động với bash: **253/255** case khớp.

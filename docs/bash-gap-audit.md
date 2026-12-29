@@ -70,7 +70,7 @@
 
 **Đợt 6 (v1.2.0) đã làm:**
 - **`select`:** menu đánh số ra stderr, `PS3`, `REPLY`, dòng trống in lại menu, EOF kết thúc với exit 1, `break`.
-- **extglob** `?(…)` `*(…)` `+(…)` `@(…)` `!(…)`: trong glob tên file (tự duyệt thư mục), `case`, `[[ == ]]`, `${x#…}` / `${x%…}` / `${x//…}`; lồng nhau, phần trong nháy khớp nguyên văn. Giới hạn: `$biến` bên trong ngoặc extglob không được expand.
+- **extglob** `?(…)` `*(…)` `+(…)` `@(…)` `!(…)`: trong glob tên file (tự duyệt thư mục), `case`, `[[ == ]]`, `${x#…}` / `${x%…}` / `${x//…}`; lồng nhau, phần trong nháy khớp nguyên văn. `$biến` trong ngoặc được expand.
 - **nameref:** `declare -n` / `local -n` / `declare +n` / `unset -n`, `${!ref}` trả tên đích; đọc, gán, `+=`, mảng chỉ số và mảng kết hợp, số học đều đi qua biến đích. Giới hạn: đích dạng `arr[i]` và `for ref in …` (đổi đích từng vòng) chưa hỗ trợ.
 - **`coproc [TÊN] lệnh`:** `${TÊN[0]}` / `${TÊN[1]}` / `TÊN_PID` (mặc định `COPROC`), fd ≥ 10 không rò sang lệnh con; `read -u N`.
 - **trap `DEBUG` / `RETURN`:** DEBUG chạy trước mỗi lệnh đơn với `$BASH_COMMAND`; RETURN chạy khi function / file `source` xong; không kế thừa vào function trừ khi `set -T` (`functrace`). Giới hạn: DEBUG chưa chạy trước `for` / `case` / `[[ ]]` / `(( ))` (bash có).

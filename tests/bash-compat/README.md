@@ -4,7 +4,7 @@ So sánh hành vi của `jaksh` với `bash`. Mọi kịch bản chạy với `H
 
 | File | Nội dung |
 |---|---|
-| `cases.py` + `run.py` | 255 đoạn lệnh (160 cơ bản + 55 script nâng cao + 20 trap / thư mục / hệ thống + 20 `select` / extglob / nameref / `coproc` / trap DEBUG-RETURN / `$LINENO`) chạy bằng `bash -c` và `jaksh -c`, so stdout + exit code |
+| `cases.py` + `run.py` | 259 đoạn lệnh (162 cơ bản + 55 script nâng cao + 20 trap / thư mục / hệ thống + 22 `select` / extglob / nameref / `coproc` / trap DEBUG-RETURN / `$LINENO`) chạy bằng `bash -c` và `jaksh -c`, so stdout + exit code |
 | `signals.py` | Ctrl-C / Ctrl-Z / Ctrl-\ / `fg` / `bg` / `kill %N` / thoát khi còn job dừng, lái qua pty |
 | `repl.py` | REPL: trap INT, Ctrl-X Ctrl-E, `fc -s`, `history -d`, Tab `$BIẾN`, `set -o vi`, `pushd` |
 | `history.py` | Đợt 5: kho lịch sử (nhập `#V2`, `--long/--here/--failed`, 2 tab chia sẻ), Ctrl-R fuzzy, xác nhận lệnh nguy hiểm, tô màu |

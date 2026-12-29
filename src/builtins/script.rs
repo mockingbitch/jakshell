@@ -130,26 +130,97 @@ pub fn let_(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     Ok((last == 0) as i32)
 }
 
-/// `shopt [-s|-u|-p|-q] [tên...]`
+/// `complete` / `compopt`: jaksh có Tab completion riêng (`compspec.rs`) nên chỉ
+/// nhận cho êm, để `.bashrc` và script completion của công cụ khác nạp được.
+/// `complete -p tên` trả 1 (như bash khi chưa có khai báo nào).
+pub fn complete(args: &[&str]) -> Result<i32> {
+    Ok((args.first() == Some(&"-p") && args.len() > 1) as i32)
+}
+
+/// `shopt -o …`: cùng bảng tuỳ chọn với `set -o`.
+fn shopt_set_o(shell: &Rc<RefCell<Shell>>, names: &[&str], set: Option<bool>, print: bool, quiet: bool) -> Result<i32> {
+    let all: Vec<&str> = crate::shell::ShellOpts::NAMES.iter().map(|(n, _)| *n).collect();
+    let mut code = 0;
+    for n in if names.is_empty() { &all[..] } else { names } {
+        if let (Some(on), false) = (set, names.is_empty()) {
+            if let Err(e) = super::set_named_option(shell, n, on) {
+                eprintln!("jaksh: {}", e);
+                code = 1;
+            }
+            continue;
+        }
+        let known = shell.borrow().opts.get(n);
+        if known.is_none() && !super::HARMLESS_SET_O.contains(n) {
+            eprintln!("jaksh: shopt: {}: tên tuỳ chọn không hợp lệ", n);
+            code = 1;
+            continue;
+        }
+        // Tuỳ chọn jaksh không có (posix, history…) luôn là tắt.
+        let on = known.unwrap_or(false);
+        if names.is_empty() && set.is_some_and(|s| s != on) {
+            continue;
+        }
+        if !on && !names.is_empty() {
+            code = 1;
+        }
+        if quiet {
+            continue;
+        }
+        if print {
+            println!("set {}o {}", if on { '-' } else { '+' }, n);
+        } else {
+            println!("{:<15} {}", n, if on { "on" } else { "off" });
+        }
+    }
+    Ok(code)
+}
+
+/// `shopt [-s|-u] [-pqo] [tên...]`
 pub fn shopt(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
     // Tuỳ chọn của bash không ảnh hưởng jaksh — nhận cho êm để .bashrc chạy được.
     const HARMLESS: [&str; 12] = [
         "checkwinsize", "histappend", "cmdhist", "progcomp", "interactive_comments", "promptvars", "hostcomplete",
         "complete_fullquote", "sourcepath", "autocd", "cdspell", "checkhash",
     ];
+    // Tên bash hợp lệ nhưng jaksh không có: hỏi thì trả lời "tắt".
+    const UNSUPPORTED: [&str; 32] = [
+        "array_expand_once", "assoc_expand_once", "bash_source_fullpath", "cdable_vars", "checkjobs", "compat31",
+        "compat32", "compat40", "compat41", "compat42", "compat43", "compat44", "direxpand", "dirspell", "execfail",
+        "extdebug", "extquote", "force_fignore", "globasciiranges", "globskipdots", "gnu_errfmt", "histreedit",
+        "histverify", "huponexit", "inherit_errexit", "lithist", "localvar_inherit", "localvar_unset", "mailwarn",
+        "no_empty_cmd_completion", "patsub_replacement", "progcomp_alias",
+    ];
     let mut set = None;
     let mut print = false;
     let mut quiet = false;
-    let mut names = Vec::new();
-    for a in args {
-        match *a {
-            "-s" => set = Some(true),
-            "-u" => set = Some(false),
-            "-p" => print = true,
-            "-q" => quiet = true,
-            "-o" => {}
-            n => names.push(n),
+    let mut set_o = false;
+    let mut names: Vec<&str> = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        // Cờ gộp được: `shopt -oq posix`, `shopt -po monitor`.
+        let Some(flags) = a.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            names.extend(&args[i..]);
+            break;
+        };
+        if flags == "-" {
+            names.extend(&args[i + 1..]);
+            break;
         }
+        for f in flags.chars() {
+            match f {
+                's' => set = Some(true),
+                'u' => set = Some(false),
+                'p' => print = true,
+                'q' => quiet = true,
+                'o' => set_o = true,
+                _ => {
+                    eprintln!("jaksh: shopt: -{}: tuỳ chọn không hợp lệ", f);
+                    return Ok(2);
+                }
+            }
+        }
+    }
+    if set_o {
+        return shopt_set_o(shell, &names, set, print, quiet);
     }
     let mut sh = shell.borrow_mut();
     if names.is_empty() {
@@ -174,12 +245,19 @@ pub fn shopt(shell: &Rc<RefCell<Shell>>, args: &[&str]) -> Result<i32> {
                     if !*slot {
                         code = 1;
                     }
-                    if !quiet {
+                    if print && !quiet {
+                        println!("shopt {} {}", if *slot { "-s" } else { "-u" }, n);
+                    } else if !quiet {
                         println!("{:<15} {}", n, if *slot { "on" } else { "off" });
                     }
                 }
             },
             None if HARMLESS.contains(&n) => {}
+            None if UNSUPPORTED.contains(&n) => {
+                if set.is_none() {
+                    code = 1;
+                }
+            }
             None => {
                 eprintln!("jaksh: shopt: {}: tên tuỳ chọn không hợp lệ", n);
                 code = 1;

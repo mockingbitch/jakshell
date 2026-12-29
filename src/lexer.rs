@@ -506,9 +506,12 @@ fn flush(buf: &mut String, parts: &mut Vec<WordPart>, quoted: bool) {
 }
 
 /// Đọc cụm extglob tại `start` (ký tự `?*+@!`, ngay sau là `(`) tới `)` khớp.
-/// Phần trong nháy thành ký tự được escape bằng `\` (khớp nguyên văn).
+/// Phần trong nháy thành ký tự được escape bằng `\` (khớp nguyên văn); `$biến`,
+/// `$(lệnh)` thành phần riêng để expand lúc chạy.
 /// `None` nếu không đóng ngoặc trên cùng dòng lệnh.
-fn read_extglob(bytes: &[char], start: usize) -> Option<(String, usize)> {
+fn read_extglob(bytes: &[char], start: usize) -> Option<(Vec<WordPart>, usize)> {
+    let mut parts = Vec::new();
+    let mut spaced = false;
     let mut out = String::new();
     out.push(bytes[start]);
     out.push('(');
@@ -523,18 +526,42 @@ fn read_extglob(bytes: &[char], start: usize) -> Option<(String, usize)> {
     while i < bytes.len() {
         let c = bytes[i];
         match c {
-            '\n' | ';' | '&' | '<' | '>' | '$' | '`' => return None,
+            '\n' | ';' | '&' | '<' | '>' => return None,
+            '$' | '`' => {
+                if let Some((part, next)) = read_dollar(bytes, i).ok()? {
+                    flush(&mut out, &mut parts, false);
+                    parts.push(part);
+                    i = next;
+                    continue;
+                }
+                // `$'…'` / `$"…"` trong ngoặc: chưa hỗ trợ.
+                if matches!(bytes.get(i + 1), Some('\'' | '"')) {
+                    return None;
+                }
+            }
             '\\' if i + 1 < bytes.len() => {
                 escape(&mut out, bytes[i + 1]);
                 i += 2;
                 continue;
             }
-            '\'' | '"' => {
+            '"' => {
+                let (inner, next) = read_double_quoted(bytes, i + 1).ok()?;
+                if inner.iter().all(|p| matches!(p, WordPart::Quoted(_))) {
+                    for p in &inner {
+                        if let WordPart::Quoted(s) = p {
+                            s.chars().for_each(|c| escape(&mut out, c));
+                        }
+                    }
+                } else {
+                    flush(&mut out, &mut parts, false);
+                    parts.push(WordPart::DQ(inner));
+                }
+                i = next;
+                continue;
+            }
+            '\'' => {
                 let mut j = i + 1;
                 while j < bytes.len() && bytes[j] != c {
-                    if c == '"' && bytes[j] == '$' {
-                        return None;
-                    }
                     escape(&mut out, bytes[j]);
                     j += 1;
                 }
@@ -548,11 +575,16 @@ fn read_extglob(bytes: &[char], start: usize) -> Option<(String, usize)> {
             ')' => {
                 depth -= 1;
                 if depth == 0 {
+                    // `!(grep $x file)` là phủ định subshell, không phải pattern.
+                    if spaced && bytes[start] == '!' && !parts.is_empty() {
+                        return None;
+                    }
                     out.push(')');
-                    return Some((out, i + 1));
+                    flush(&mut out, &mut parts, false);
+                    return Some((parts, i + 1));
                 }
             }
-            c if c.is_whitespace() && depth == 0 => return None,
+            c if c.is_whitespace() => spaced = true,
             _ => {}
         }
         out.push(c);
@@ -580,8 +612,16 @@ fn read_word(bytes: &[char], start: usize, embedded: bool) -> Result<(Vec<WordPa
         }
         // extglob `?(…)` `*(…)` `+(…)` `@(…)` `!(…)`: cả cụm thuộc về từ này.
         if !embedded && matches!(c, '?' | '*' | '+' | '@' | '!') && bytes.get(i + 1) == Some(&'(') {
-            if let Some((text, next)) = read_extglob(bytes, i) {
-                buf.push_str(&text);
+            if let Some((glob, next)) = read_extglob(bytes, i) {
+                for part in glob {
+                    match part {
+                        WordPart::Literal(s) => buf.push_str(&s),
+                        part => {
+                            flush(&mut buf, &mut parts, false);
+                            parts.push(part);
+                        }
+                    }
+                }
                 i = next;
                 continue;
             }

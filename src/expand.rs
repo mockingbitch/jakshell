@@ -126,7 +126,8 @@ pub fn expand_pattern(shell: &Rc<RefCell<Shell>>, word: &[WordPart]) -> Result<S
             match seg.kind {
                 Kind::Quoted => {
                     for c in seg.text.chars() {
-                        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+                        // `(` `)` `|` có nghĩa trong extglob `@(a|"$x")`.
+                        if matches!(c, '*' | '?' | '[' | ']' | '\\' | '(' | ')' | '|') {
                             out.push('\\');
                         }
                         out.push(c);
